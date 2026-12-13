@@ -78,6 +78,34 @@ button {
   gap: 8px;
 }
 
+.program-switcher {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1fr;
+  gap: 6px;
+  padding: 4px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.program-tab {
+  min-height: 44px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.9rem;
+  font-weight: 700;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.program-tab.is-active {
+  background: var(--accent);
+  color: #ffffff;
+}
+
 .header-row {
   display: flex;
   align-items: flex-start;

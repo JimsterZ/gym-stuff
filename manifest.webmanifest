@@ -1,7 +1,7 @@
 {
-  "name": "Gym Stuff — Push Session",
+  "name": "Gym Stuff",
   "short_name": "Gym Stuff",
-  "description": "Fast mobile-first workout tracker for your Push session.",
+  "description": "Fast mobile-first workout tracker for Push and Pull sessions.",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",

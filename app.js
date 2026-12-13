@@ -1,12 +1,14 @@
 import { PROGRAMS } from "./data/workouts.js";
 
 const STORAGE_PREFIX = "gym-stuff:session:v1";
+const ACTIVE_PROGRAM_KEY = "gym-stuff:active-program:v1";
 const RESET_CONFIRM_TIMEOUT_MS = 4000;
 const COPY_FEEDBACK_TIMEOUT_MS = 2000;
 
-const program = PROGRAMS[0];
+let activeProgram = resolveInitialProgram();
 
 const elements = {
+  programSwitcher: document.getElementById("program-switcher"),
   title: document.getElementById("workout-title"),
   subtitle: document.getElementById("workout-subtitle"),
   setsCounter: document.getElementById("sets-counter"),
@@ -25,13 +27,40 @@ const elements = {
 };
 
 let currentDateKey = getLocalDateKey();
-let session = loadSession(program, currentDateKey);
+let session = loadSession(activeProgram, currentDateKey);
 let timer = { status: "idle" };
 let timerIntervalId = null;
 const expandedVideos = new Set();
 let resetArmed = false;
 let resetTimeoutId = null;
 let copyTimeoutId = null;
+
+function findProgramById(candidateId) {
+  if (typeof candidateId !== "string") return null;
+  const normalized = candidateId.trim().toLowerCase();
+  if (!normalized) return null;
+  return PROGRAMS.find((item) => item.id.toLowerCase() === normalized) || null;
+}
+
+function resolveInitialProgram() {
+  const params = new URLSearchParams(window.location.search);
+  const queryId = params.get("program") || params.get("workout");
+  const fromQuery = findProgramById(queryId);
+  if (fromQuery) return fromQuery;
+
+  const hashId = window.location.hash.replace(/^#/, "");
+  const fromHash = findProgramById(hashId);
+  if (fromHash) return fromHash;
+
+  try {
+    const savedId = window.localStorage.getItem(ACTIVE_PROGRAM_KEY);
+    const fromStorage = findProgramById(savedId);
+    if (fromStorage) return fromStorage;
+  } catch {
+  }
+
+  return PROGRAMS[0];
+}
 
 function getLocalDateKey(date = new Date()) {
   const year = date.getFullYear();
@@ -131,7 +160,7 @@ function loadSession(targetProgram, dateKey) {
 function saveSession() {
   try {
     window.localStorage.setItem(
-      getStorageKey(program.id, currentDateKey),
+      getStorageKey(activeProgram.id, currentDateKey),
       JSON.stringify(session),
     );
   } catch {
@@ -140,7 +169,7 @@ function saveSession() {
 
 function clearSavedSession() {
   try {
-    window.localStorage.removeItem(getStorageKey(program.id, currentDateKey));
+    window.localStorage.removeItem(getStorageKey(activeProgram.id, currentDateKey));
   } catch {
   }
 }
@@ -148,7 +177,7 @@ function clearSavedSession() {
 function countCoreSets() {
   let done = 0;
   let total = 0;
-  for (const exercise of program.exercises) {
+  for (const exercise of activeProgram.exercises) {
     if (exercise.optional) continue;
     total += exercise.targetSets;
     const exState = session.exercises[exercise.id];
@@ -305,7 +334,7 @@ function renderVideoSection(exercise, container) {
     const primaryBtn = document.createElement("button");
     primaryBtn.type = "button";
     primaryBtn.className = "swap-btn";
-    primaryBtn.textContent = "Default: Pec Deck";
+    primaryBtn.textContent = exercise.video.label || "Default";
     primaryBtn.setAttribute("aria-pressed", String(exState.videoMode === "primary"));
     primaryBtn.addEventListener("click", () => {
       if (exState.videoMode !== "primary") {
@@ -628,7 +657,7 @@ function renderExerciseCard(exercise, index) {
 
 function renderAllExercises() {
   const fragment = document.createDocumentFragment();
-  program.exercises.forEach((exercise, idx) => {
+  activeProgram.exercises.forEach((exercise, idx) => {
     fragment.appendChild(renderExerciseCard(exercise, idx));
   });
   elements.exerciseList.replaceChildren(fragment);
@@ -637,10 +666,10 @@ function renderAllExercises() {
 function buildCheckinMarkdown() {
   const { done, total } = countCoreSets();
   const lines = [
-    `### ${currentDateKey} - ${program.title} (${done}/${total} core sets)`,
+    `### ${currentDateKey} - ${activeProgram.title} (${done}/${total} core sets)`,
   ];
 
-  for (const exercise of program.exercises) {
+  for (const exercise of activeProgram.exercises) {
     const exState = session.exercises[exercise.id];
     const doneSets = exState.sets.filter(Boolean).length;
     const optionalLabel = exercise.optional ? " *(Optional)*" : "";
@@ -697,11 +726,63 @@ function disarmReset() {
   elements.resetTodayBtn.classList.remove("is-armed");
 }
 
+function renderProgramHeader() {
+  document.title = `${activeProgram.title} — Gym Stuff`;
+  elements.title.textContent = activeProgram.title;
+  elements.subtitle.textContent = `${activeProgram.subtitle} · ${activeProgram.durationMinutes}`;
+}
+
+function renderProgramSwitcher() {
+  const fragment = document.createDocumentFragment();
+  for (const item of PROGRAMS) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = item.id === activeProgram.id;
+    btn.className = isActive ? "program-tab is-active" : "program-tab";
+    btn.textContent = item.shortTitle || item.title;
+    if (isActive) {
+      btn.setAttribute("aria-current", "page");
+    }
+    btn.addEventListener("click", () => {
+      switchProgram(item);
+    });
+    fragment.appendChild(btn);
+  }
+  elements.programSwitcher.replaceChildren(fragment);
+}
+
+function switchProgram(nextProgram, { updateHash = true } = {}) {
+  if (!nextProgram || nextProgram.id === activeProgram.id) return;
+
+  activeProgram = nextProgram;
+
+  try {
+    window.localStorage.setItem(ACTIVE_PROGRAM_KEY, activeProgram.id);
+  } catch {
+  }
+
+  if (updateHash) {
+    try {
+      window.history.replaceState(null, "", `${window.location.pathname}#${activeProgram.id}`);
+    } catch {
+    }
+  }
+
+  currentDateKey = getLocalDateKey();
+  session = loadSession(activeProgram, currentDateKey);
+  expandedVideos.clear();
+  disarmReset();
+  renderProgramHeader();
+  renderProgramSwitcher();
+  renderProgress();
+  renderAllExercises();
+}
+
 function handleDayRolloverIfNeeded() {
   const latestKey = getLocalDateKey();
   if (latestKey !== currentDateKey) {
     currentDateKey = latestKey;
-    session = loadSession(program, currentDateKey);
+    session = loadSession(activeProgram, currentDateKey);
     expandedVideos.clear();
     disarmReset();
     renderProgress();
@@ -710,12 +791,19 @@ function handleDayRolloverIfNeeded() {
 }
 
 function init() {
-  elements.title.textContent = program.title;
-  elements.subtitle.textContent = `${program.subtitle} · ${program.durationMinutes}`;
-
+  renderProgramHeader();
+  renderProgramSwitcher();
   renderProgress();
   renderTimerBanner();
   renderAllExercises();
+
+  window.addEventListener("hashchange", () => {
+    const hashId = window.location.hash.replace(/^#/, "");
+    const target = findProgramById(hashId);
+    if (target) {
+      switchProgram(target, { updateHash: false });
+    }
+  });
 
   elements.restMinus.addEventListener("click", () => adjustRestTimer(-15));
   elements.restPlus.addEventListener("click", () => adjustRestTimer(30));
@@ -749,7 +837,7 @@ function init() {
 
     disarmReset();
     clearSavedSession();
-    session = createDefaultSession(program);
+    session = createDefaultSession(activeProgram);
     expandedVideos.clear();
     dismissRestTimer();
     renderProgress();
