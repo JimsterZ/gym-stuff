@@ -5,11 +5,12 @@
 Mobile workout tracker, structured programs, and Apple Notes sync script.
 
 ## Live App
-- [Open Push Session Web App](https://jimsterz.github.io/gym-stuff/)
+- [Push Session](https://jimsterz.github.io/gym-stuff/#push)
+- [Pull Session](https://jimsterz.github.io/gym-stuff/#pull)
 
 ## Programs
 - [Push Session](programs/push.md)
-- Pull Session (planned)
+- [Pull Session](programs/pull.md)
 - Legs Session (planned)
 
 ## Apple Notes Sync
@@ -17,4 +18,7 @@ Mobile workout tracker, structured programs, and Apple Notes sync script.
 node scripts/sync-apple-note.mjs --url "https://jimsterz.github.io/gym-stuff/" --mode notes
 # Or copy Rich Text with clickable links to clipboard:
 node scripts/sync-apple-note.mjs --url "https://jimsterz.github.io/gym-stuff/" --mode clipboard
+
+# Pull Program sync:
+node scripts/sync-apple-note.mjs --program pull --url "https://jimsterz.github.io/gym-stuff/#pull" --mode notes
 ```
