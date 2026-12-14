@@ -7,11 +7,12 @@ Mobile workout tracker, structured programs, and Apple Notes sync script.
 ## Live App
 - [Push Session](https://jimsterz.github.io/gym-stuff/#push)
 - [Pull Session](https://jimsterz.github.io/gym-stuff/#pull)
+- [Legs Session](https://jimsterz.github.io/gym-stuff/#legs)
 
 ## Programs
 - [Push Session](programs/push.md)
 - [Pull Session](programs/pull.md)
-- Legs Session (planned)
+- [Legs Session](programs/legs.md)
 
 ## Apple Notes Sync
 ```bash
@@ -21,4 +22,7 @@ node scripts/sync-apple-note.mjs --url "https://jimsterz.github.io/gym-stuff/" -
 
 # Pull Program sync:
 node scripts/sync-apple-note.mjs --program pull --url "https://jimsterz.github.io/gym-stuff/#pull" --mode notes
+
+# Legs Program sync:
+node scripts/sync-apple-note.mjs --program legs --url "https://jimsterz.github.io/gym-stuff/#legs" --mode notes
 ```
