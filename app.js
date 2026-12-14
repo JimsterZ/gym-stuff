@@ -2,8 +2,11 @@ import { PROGRAMS } from "./data/workouts.js";
 
 const STORAGE_PREFIX = "gym-stuff:session:v1";
 const ACTIVE_PROGRAM_KEY = "gym-stuff:active-program:v1";
+const PREFS_KEY = "gym-stuff:prefs:v1";
 const RESET_CONFIRM_TIMEOUT_MS = 4000;
 const COPY_FEEDBACK_TIMEOUT_MS = 2000;
+const UNDO_TOAST_TIMEOUT_MS = 6000;
+const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 let activeProgram = resolveInitialProgram();
 
@@ -11,29 +14,102 @@ const elements = {
   programSwitcher: document.getElementById("program-switcher"),
   title: document.getElementById("workout-title"),
   subtitle: document.getElementById("workout-subtitle"),
+  sessionDuration: document.getElementById("session-duration"),
+  sessionRestGuide: document.getElementById("session-rest-guide"),
   setsCounter: document.getElementById("sets-counter"),
+  setsOptionalPill: document.getElementById("sets-optional-pill"),
   sessionDate: document.getElementById("session-date"),
   progressTrack: document.getElementById("progress-track"),
   progressFill: document.getElementById("progress-fill"),
+  completionBanner: document.getElementById("completion-banner"),
+  completionBannerDetail: document.getElementById("completion-banner-detail"),
+  heroCopyCheckinBtn: document.getElementById("hero-copy-checkin-btn"),
+  filterAllBtn: document.getElementById("filter-all-btn"),
+  filterRemainingBtn: document.getElementById("filter-remaining-btn"),
+  quickJumpStrip: document.getElementById("quick-jump-strip"),
+  exerciseList: document.getElementById("exercise-list"),
+  toastRegion: document.getElementById("toast-region"),
+  srAnnouncer: document.getElementById("sr-announcer"),
+  bottomDock: document.getElementById("bottom-dock"),
   restBanner: document.getElementById("rest-banner"),
+  restProgressFill: document.getElementById("rest-progress-fill"),
   restTime: document.getElementById("rest-time"),
   restLabel: document.getElementById("rest-label"),
+  restSoundToggle: document.getElementById("rest-sound-toggle"),
   restMinus: document.getElementById("rest-minus"),
   restPlus: document.getElementById("rest-plus"),
   restDismiss: document.getElementById("rest-dismiss"),
-  exerciseList: document.getElementById("exercise-list"),
   copyCheckinBtn: document.getElementById("copy-checkin-btn"),
+  historyBtn: document.getElementById("history-btn"),
   resetTodayBtn: document.getElementById("reset-today-btn"),
+  historyDialog: document.getElementById("history-dialog"),
+  historyCloseBtn: document.getElementById("history-close-btn"),
+  dialogTabCheckin: document.getElementById("dialog-tab-checkin"),
+  dialogTabHistory: document.getElementById("dialog-tab-history"),
+  dialogFeedback: document.getElementById("dialog-feedback"),
+  dialogPanelCheckin: document.getElementById("dialog-panel-checkin"),
+  dialogPanelHistory: document.getElementById("dialog-panel-history"),
+  checkinPreview: document.getElementById("checkin-preview"),
+  dialogCopyBtn: document.getElementById("dialog-copy-btn"),
+  dialogShareBtn: document.getElementById("dialog-share-btn"),
+  historyList: document.getElementById("history-list"),
 };
 
 let currentDateKey = getLocalDateKey();
+let prefs = loadPrefs();
 let session = loadSession(activeProgram, currentDateKey);
 let timer = { status: "idle" };
 let timerIntervalId = null;
 const expandedVideos = new Set();
+let exerciseFilter = "all";
+const hiddenCompletedInFilter = new Set();
 let resetArmed = false;
 let resetTimeoutId = null;
 let copyTimeoutId = null;
+let toastTimeoutId = null;
+let audioCtx = null;
+let lastFocusedBeforeDialog = null;
+
+function prefersReducedMotion() {
+  return Boolean(
+    window.matchMedia &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches,
+  );
+}
+
+function escapeRegExp(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isPlainObject(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidDateKey(dateKey) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) return false;
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  return (
+    dt.getFullYear() === y &&
+    dt.getMonth() === m - 1 &&
+    dt.getDate() === d
+  );
+}
+
+function formatFriendlyDate(dateKey) {
+  if (!isValidDateKey(dateKey)) return dateKey;
+  const [y, m, d] = dateKey.split("-").map(Number);
+  const dt = new Date(y, m - 1, d);
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      weekday: "short",
+      month: "short",
+      day: "numeric",
+    }).format(dt);
+  } catch {
+    return dateKey;
+  }
+}
 
 function findProgramById(candidateId) {
   if (typeof candidateId !== "string") return null;
@@ -73,6 +149,80 @@ function getStorageKey(programId, dateKey) {
   return `${STORAGE_PREFIX}:${programId}:${dateKey}`;
 }
 
+function loadPrefs() {
+  const fallback = { soundEnabled: true, collapsed: Object.create(null) };
+  try {
+    const raw = window.localStorage.getItem(PREFS_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw);
+    if (!isPlainObject(parsed)) return fallback;
+
+    const soundEnabled =
+      typeof parsed.soundEnabled === "boolean" ? parsed.soundEnabled : true;
+    const collapsed = Object.create(null);
+    if (isPlainObject(parsed.collapsed)) {
+      const keys = Object.keys(parsed.collapsed)
+        .filter((key) => !FORBIDDEN_KEYS.has(key))
+        .slice(-10);
+      for (const key of keys) {
+        const list = parsed.collapsed[key];
+        if (Array.isArray(list)) {
+          collapsed[key] = list.filter((id) => typeof id === "string").slice(0, 30);
+        }
+      }
+    }
+    return { soundEnabled, collapsed };
+  } catch {
+    return fallback;
+  }
+}
+
+function savePrefs() {
+  try {
+    const safeCollapsed = Object.create(null);
+    const keys = Object.keys(prefs.collapsed)
+      .filter((key) => !FORBIDDEN_KEYS.has(key))
+      .slice(-10);
+    for (const key of keys) {
+      safeCollapsed[key] = prefs.collapsed[key];
+    }
+    prefs.collapsed = safeCollapsed;
+    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+  }
+}
+
+function getCollapsedKey(programId = activeProgram.id, dateKey = currentDateKey) {
+  return `${programId}:${dateKey}`;
+}
+
+function isExerciseCollapsed(exerciseId) {
+  const list = prefs.collapsed[getCollapsedKey()];
+  return Array.isArray(list) && list.includes(exerciseId);
+}
+
+function setExerciseCollapsed(exerciseId, collapsed) {
+  const key = getCollapsedKey();
+  const existing = Array.isArray(prefs.collapsed[key]) ? prefs.collapsed[key] : [];
+  const next = new Set(existing);
+  if (collapsed) {
+    next.add(exerciseId);
+  } else {
+    next.delete(exerciseId);
+  }
+  if (next.size === 0) {
+    delete prefs.collapsed[key];
+  } else {
+    prefs.collapsed[key] = Array.from(next);
+  }
+  savePrefs();
+}
+
+function clearCollapsedForCurrentSession() {
+  delete prefs.collapsed[getCollapsedKey()];
+  savePrefs();
+}
+
 function roundWeight(value) {
   return Math.round(value * 100) / 100;
 }
@@ -100,18 +250,15 @@ function createDefaultSession(targetProgram) {
 
 function sanitizeSession(raw, targetProgram) {
   const defaults = createDefaultSession(targetProgram);
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  if (!isPlainObject(raw)) {
     return defaults;
   }
 
-  const rawExercises =
-    raw.exercises && typeof raw.exercises === "object" && !Array.isArray(raw.exercises)
-      ? raw.exercises
-      : {};
+  const rawExercises = isPlainObject(raw.exercises) ? raw.exercises : {};
 
   for (const exercise of targetProgram.exercises) {
     const candidate = rawExercises[exercise.id];
-    if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    if (!isPlainObject(candidate)) {
       continue;
     }
 
@@ -145,16 +292,77 @@ function sanitizeSession(raw, targetProgram) {
   return defaults;
 }
 
+function readStoredSessionOnly(targetProgram, dateKey) {
+  try {
+    const raw = window.localStorage.getItem(getStorageKey(targetProgram.id, dateKey));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return sanitizeSession(parsed, targetProgram);
+  } catch {
+    return null;
+  }
+}
+
+function findPriorSessionCalibration(targetProgram, beforeDateKey) {
+  const keyPattern = new RegExp(
+    `^${escapeRegExp(STORAGE_PREFIX)}:${escapeRegExp(targetProgram.id)}:(\\d{4}-\\d{2}-\\d{2})$`,
+  );
+  const candidates = [];
+
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const storageKey = window.localStorage.key(i);
+      if (!storageKey) continue;
+      const match = keyPattern.exec(storageKey);
+      if (!match) continue;
+      const matchedDate = match[1];
+      if (!isValidDateKey(matchedDate) || matchedDate >= beforeDateKey) {
+        continue;
+      }
+      candidates.push({ dateKey: matchedDate, storageKey });
+    }
+  } catch {
+    return null;
+  }
+
+  candidates.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
+
+  for (const item of candidates) {
+    try {
+      const raw = window.localStorage.getItem(item.storageKey);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw);
+      if (!isPlainObject(parsed)) continue;
+      return sanitizeSession(parsed, targetProgram);
+    } catch {
+      continue;
+    }
+  }
+
+  return null;
+}
+
 function loadSession(targetProgram, dateKey) {
   try {
     const raw = window.localStorage.getItem(getStorageKey(targetProgram.id, dateKey));
-    if (!raw) {
-      return createDefaultSession(targetProgram);
+    if (raw !== null) {
+      return sanitizeSession(JSON.parse(raw), targetProgram);
     }
-    return sanitizeSession(JSON.parse(raw), targetProgram);
   } catch {
     return createDefaultSession(targetProgram);
   }
+
+  const prior = findPriorSessionCalibration(targetProgram, dateKey);
+  const seeded = createDefaultSession(targetProgram);
+  if (!prior) return seeded;
+
+  for (const exercise of targetProgram.exercises) {
+    const priorEx = prior.exercises[exercise.id];
+    if (!priorEx) continue;
+    seeded.exercises[exercise.id].weightKg = priorEx.weightKg;
+    seeded.exercises[exercise.id].videoMode = priorEx.videoMode;
+  }
+  return seeded;
 }
 
 function saveSession() {
@@ -167,35 +375,203 @@ function saveSession() {
   }
 }
 
-function clearSavedSession() {
+function cloneSessionData(data) {
   try {
-    window.localStorage.removeItem(getStorageKey(activeProgram.id, currentDateKey));
+    return JSON.parse(JSON.stringify(data));
   } catch {
+    return createDefaultSession(activeProgram);
   }
 }
 
-function countCoreSets() {
+function countSets(targetProgram = activeProgram, targetSession = session) {
   let done = 0;
   let total = 0;
-  for (const exercise of activeProgram.exercises) {
-    if (exercise.optional) continue;
-    total += exercise.targetSets;
-    const exState = session.exercises[exercise.id];
-    done += exState.sets.filter(Boolean).length;
+  let optDone = 0;
+  let optTotal = 0;
+
+  for (const exercise of targetProgram.exercises) {
+    const exState = targetSession.exercises[exercise.id];
+    const exDone = exState ? exState.sets.filter(Boolean).length : 0;
+    if (exercise.optional) {
+      optTotal += exercise.targetSets;
+      optDone += exDone;
+    } else {
+      total += exercise.targetSets;
+      done += exDone;
+    }
   }
-  return { done, total };
+  return { done, total, optDone, optTotal };
+}
+
+function isExerciseComplete(exercise, targetSession = session) {
+  const exState = targetSession.exercises[exercise.id];
+  return Boolean(exState) && exState.sets.every(Boolean);
+}
+
+function getNextUpExerciseId() {
+  for (const exercise of activeProgram.exercises) {
+    if (!exercise.optional && !isExerciseComplete(exercise)) {
+      return exercise.id;
+    }
+  }
+  return null;
+}
+
+function getExerciseUnitHint(exercise) {
+  const cueText = Array.isArray(exercise.cues) ? exercise.cues.join(" ").toLowerCase() : "";
+  if (cueText.includes("per dumbbell")) return "Per dumbbell";
+  if (cueText.includes("total weight")) return "Total weight (or log per side)";
+  if (cueText.includes("per side")) return "Per side";
+  return "";
+}
+
+function announceSr(message) {
+  if (!elements.srAnnouncer) return;
+  elements.srAnnouncer.textContent = "";
+  window.requestAnimationFrame(() => {
+    elements.srAnnouncer.textContent = message;
+  });
+}
+
+function updateDocumentTitle() {
+  let prefix = "";
+  if (timer.status === "running") {
+    prefix = `[${formatClock(getRemainingSeconds(timer))}] `;
+  } else if (timer.status === "done") {
+    prefix = "[Rest Done] ";
+  }
+  const nextTitle = `${prefix}${activeProgram.title} — Gym Stuff`;
+  if (document.title !== nextTitle) {
+    document.title = nextTitle;
+  }
+}
+
+function updateDockClearance() {
+  if (!elements.bottomDock) return;
+  const dockHeight = elements.bottomDock.offsetHeight;
+  const effectiveDockHeight = dockHeight > 0 ? dockHeight : 74;
+  const clearance = dockHeight > 0 ? dockHeight + 18 : 168;
+  document.documentElement.style.setProperty(
+    "--dock-height",
+    `${effectiveDockHeight}px`,
+  );
+  document.documentElement.style.setProperty(
+    "--dock-clearance",
+    `calc(${clearance}px + env(safe-area-inset-bottom))`,
+  );
 }
 
 function renderProgress() {
-  const { done, total } = countCoreSets();
+  const { done, total, optDone } = countSets();
   elements.setsCounter.textContent = `${done} / ${total} sets`;
-  elements.sessionDate.textContent = currentDateKey;
+
+  if (optDone > 0) {
+    elements.setsOptionalPill.hidden = false;
+    elements.setsOptionalPill.textContent = `+${optDone} opt`;
+  } else {
+    elements.setsOptionalPill.hidden = true;
+  }
+
+  elements.sessionDate.textContent = formatFriendlyDate(currentDateKey);
+  elements.sessionDate.setAttribute("datetime", currentDateKey);
+  elements.sessionDate.title = currentDateKey;
 
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   elements.progressFill.style.width = `${pct}%`;
-  elements.progressFill.classList.toggle("is-complete", total > 0 && done === total);
+  const allCoreDone = total > 0 && done === total;
+  elements.progressFill.classList.toggle("is-complete", allCoreDone);
   elements.progressTrack.setAttribute("aria-valuemax", String(total));
   elements.progressTrack.setAttribute("aria-valuenow", String(done));
+
+  elements.completionBanner.hidden = !allCoreDone;
+  if (allCoreDone) {
+    const optSuffix = optDone > 0 ? ` (+${optDone} optional)` : "";
+    elements.completionBannerDetail.textContent = `${done}/${total} core sets logged${optSuffix} — ready to share.`;
+  }
+}
+
+function renderQuickJumpStrip() {
+  const fragment = document.createDocumentFragment();
+  const nextUpId = getNextUpExerciseId();
+
+  activeProgram.exercises.forEach((exercise, idx) => {
+    const orderNum = exercise.order ?? idx + 1;
+    const complete = isExerciseComplete(exercise);
+    const isNext = exercise.id === nextUpId;
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "jump-chip";
+    if (complete) btn.classList.add("is-done");
+    else if (isNext) btn.classList.add("is-next");
+    if (exercise.optional) btn.classList.add("is-optional");
+
+    btn.textContent = complete ? `✓ ${orderNum}` : String(orderNum);
+    btn.setAttribute(
+      "aria-label",
+      `Jump to ${orderNum}. ${exercise.name}${complete ? " (completed)" : isNext ? " (up next)" : ""}`,
+    );
+    btn.title = `${orderNum}. ${exercise.name}`;
+
+    btn.addEventListener("click", () => {
+      jumpToExercise(exercise.id);
+    });
+
+    fragment.appendChild(btn);
+  });
+
+  elements.quickJumpStrip.replaceChildren(fragment);
+}
+
+function jumpToExercise(exerciseId) {
+  let needsRender = false;
+  if (exerciseFilter === "remaining" && hiddenCompletedInFilter.has(exerciseId)) {
+    exerciseFilter = "all";
+    hiddenCompletedInFilter.clear();
+    updateFilterButtons();
+    needsRender = true;
+  }
+
+  if (isExerciseCollapsed(exerciseId)) {
+    setExerciseCollapsed(exerciseId, false);
+    needsRender = true;
+  }
+
+  if (needsRender) {
+    renderAllExercises();
+  }
+
+  const card = document.getElementById(`exercise-${exerciseId}`);
+  if (card) {
+    card.scrollIntoView({
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+      block: "start",
+    });
+  }
+}
+
+function updateFilterButtons() {
+  const isAll = exerciseFilter === "all";
+  elements.filterAllBtn.classList.toggle("is-active", isAll);
+  elements.filterAllBtn.setAttribute("aria-pressed", String(isAll));
+  elements.filterRemainingBtn.classList.toggle("is-active", !isAll);
+  elements.filterRemainingBtn.setAttribute("aria-pressed", String(!isAll));
+}
+
+function setExerciseFilter(nextFilter) {
+  exerciseFilter = nextFilter;
+  hiddenCompletedInFilter.clear();
+
+  if (nextFilter === "remaining") {
+    for (const exercise of activeProgram.exercises) {
+      if (isExerciseComplete(exercise)) {
+        hiddenCompletedInFilter.add(exercise.id);
+      }
+    }
+  }
+
+  updateFilterButtons();
+  renderAllExercises();
 }
 
 function formatClock(totalSeconds) {
@@ -217,6 +593,79 @@ function stopTimerInterval() {
   }
 }
 
+function getAudioContext() {
+  if (audioCtx) return audioCtx;
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx) return null;
+    audioCtx = new AudioCtx();
+    return audioCtx;
+  } catch {
+    return null;
+  }
+}
+
+function unlockAudio() {
+  if (!prefs.soundEnabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+  } catch {
+  }
+}
+
+function playRestDoneChime() {
+  if (!prefs.soundEnabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 880, start: now, duration: 0.14 },
+      { freq: 1174.66, start: now + 0.16, duration: 0.24 },
+    ];
+    for (const note of notes) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(note.freq, note.start);
+      gain.gain.setValueAtTime(0.001, note.start);
+      gain.gain.exponentialRampToValueAtTime(0.14, note.start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, note.start + note.duration);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(note.start);
+      osc.stop(note.start + note.duration + 0.02);
+    }
+  } catch {
+  }
+}
+
+function renderSoundToggle() {
+  const on = Boolean(prefs.soundEnabled);
+  elements.restSoundToggle.setAttribute("aria-pressed", String(on));
+  elements.restSoundToggle.setAttribute(
+    "aria-label",
+    on ? "Rest timer sound on, mute" : "Rest timer sound muted, unmute",
+  );
+  elements.restSoundToggle.textContent = on ? "Sound On" : "Muted";
+}
+
+function getNextSetContextText(exercise) {
+  const exState = session.exercises[exercise.id];
+  if (!exState) return `Rest · ${exercise.name}`;
+  const nextSetIdx = exState.sets.findIndex((done) => !done);
+  if (nextSetIdx !== -1) {
+    return `Next: Set ${nextSetIdx + 1} of ${exercise.targetSets} · ${exercise.name}`;
+  }
+  return `Done · ${exercise.name}`;
+}
+
 function syncTimer() {
   if (timer.status === "running") {
     const remaining = getRemainingSeconds(timer);
@@ -226,27 +675,39 @@ function syncTimer() {
         exerciseId: timer.exerciseId,
         exerciseName: timer.exerciseName,
         durationSec: timer.durationSec,
+        contextLabel: timer.contextLabel,
       };
       stopTimerInterval();
-      if (typeof navigator.vibrate === "function") {
-        navigator.vibrate([150, 80, 150]);
+      playRestDoneChime();
+      announceSr(`Rest done. Ready for ${timer.exerciseName}.`);
+      try {
+        if (typeof navigator.vibrate === "function") {
+          navigator.vibrate([150, 80, 150]);
+        }
+      } catch {
       }
     }
   }
   renderTimerBanner();
+  updateDocumentTitle();
 }
 
 function startRestTimer(exercise) {
+  unlockAudio();
   stopTimerInterval();
+  const contextLabel = getNextSetContextText(exercise);
   timer = {
     status: "running",
     exerciseId: exercise.id,
     exerciseName: exercise.name,
     durationSec: exercise.restSeconds,
     endsAtMs: Date.now() + exercise.restSeconds * 1000,
+    contextLabel,
   };
   timerIntervalId = window.setInterval(syncTimer, 250);
+  announceSr(`Rest timer started: ${exercise.restSeconds} seconds for ${exercise.name}.`);
   renderTimerBanner();
+  updateDocumentTitle();
 }
 
 function adjustRestTimer(deltaSec) {
@@ -258,20 +719,26 @@ function adjustRestTimer(deltaSec) {
         exerciseId: timer.exerciseId,
         exerciseName: timer.exerciseName,
         durationSec: timer.durationSec,
+        contextLabel: timer.contextLabel,
       };
       stopTimerInterval();
+      playRestDoneChime();
+      announceSr(`Rest done. Ready for ${timer.exerciseName}.`);
     } else {
+      const remaining = Math.ceil((nextEndsAtMs - Date.now()) / 1000);
       timer = {
         ...timer,
-        durationSec: Math.max(0, timer.durationSec + deltaSec),
+        durationSec: Math.max(remaining, timer.durationSec + deltaSec, 1),
         endsAtMs: nextEndsAtMs,
       };
     }
     renderTimerBanner();
+    updateDocumentTitle();
     return;
   }
 
   if (timer.status === "done" && deltaSec > 0) {
+    unlockAudio();
     stopTimerInterval();
     timer = {
       status: "running",
@@ -279,9 +746,11 @@ function adjustRestTimer(deltaSec) {
       exerciseName: timer.exerciseName,
       durationSec: deltaSec,
       endsAtMs: Date.now() + deltaSec * 1000,
+      contextLabel: timer.contextLabel || `Rest · ${timer.exerciseName}`,
     };
     timerIntervalId = window.setInterval(syncTimer, 250);
     renderTimerBanner();
+    updateDocumentTitle();
   }
 }
 
@@ -289,12 +758,17 @@ function dismissRestTimer() {
   stopTimerInterval();
   timer = { status: "idle" };
   renderTimerBanner();
+  updateDocumentTitle();
 }
 
 function renderTimerBanner() {
+  renderSoundToggle();
+
   if (timer.status === "idle") {
     elements.restBanner.hidden = true;
     elements.restBanner.classList.remove("is-done");
+    elements.restProgressFill.style.width = "0%";
+    updateDockClearance();
     return;
   }
 
@@ -303,15 +777,23 @@ function renderTimerBanner() {
   if (timer.status === "done") {
     elements.restBanner.classList.add("is-done");
     elements.restTime.textContent = "Rest Done";
-    elements.restLabel.textContent = timer.exerciseName;
+    elements.restLabel.textContent = `Rest Done · Ready for ${timer.exerciseName}`;
     elements.restMinus.disabled = true;
+    elements.restProgressFill.style.width = "100%";
+    updateDockClearance();
     return;
   }
 
+  const remaining = getRemainingSeconds(timer);
+  const total = Math.max(1, timer.durationSec);
+  const pct = Math.max(0, Math.min(100, (remaining / total) * 100));
+
   elements.restBanner.classList.remove("is-done");
-  elements.restTime.textContent = formatClock(getRemainingSeconds(timer));
-  elements.restLabel.textContent = `Rest · ${timer.exerciseName}`;
+  elements.restTime.textContent = formatClock(remaining);
+  elements.restLabel.textContent = timer.contextLabel || `Rest · ${timer.exerciseName}`;
   elements.restMinus.disabled = false;
+  elements.restProgressFill.style.width = `${pct}%`;
+  updateDockClearance();
 }
 
 function getActiveVideo(exercise, exState) {
@@ -327,41 +809,10 @@ function renderVideoSection(exercise, container) {
   const activeVideo = getActiveVideo(exercise, exState);
   const isExpanded = expandedVideos.has(exercise.id);
 
-  if (exercise.altVideo) {
-    const swapRow = document.createElement("div");
-    swapRow.className = "video-swap-row";
-
-    const primaryBtn = document.createElement("button");
-    primaryBtn.type = "button";
-    primaryBtn.className = "swap-btn";
-    primaryBtn.textContent = exercise.video.label || "Default";
-    primaryBtn.setAttribute("aria-pressed", String(exState.videoMode === "primary"));
-    primaryBtn.addEventListener("click", () => {
-      if (exState.videoMode !== "primary") {
-        exState.videoMode = "primary";
-        saveSession();
-        renderVideoSection(exercise, container);
-      }
-    });
-
-    const altBtn = document.createElement("button");
-    altBtn.type = "button";
-    altBtn.className = "swap-btn";
-    altBtn.textContent = exercise.altVideo.label;
-    altBtn.setAttribute("aria-pressed", String(exState.videoMode === "alt"));
-    altBtn.addEventListener("click", () => {
-      if (exState.videoMode !== "alt") {
-        exState.videoMode = "alt";
-        saveSession();
-        renderVideoSection(exercise, container);
-      }
-    });
-
-    swapRow.append(primaryBtn, altBtn);
-    container.appendChild(swapRow);
-  }
-
   if (!isExpanded) {
+    const inlineRow = document.createElement("div");
+    inlineRow.className = "video-inline-row";
+
     const facadeBtn = document.createElement("button");
     facadeBtn.type = "button";
     facadeBtn.className = "video-facade-btn";
@@ -374,6 +825,10 @@ function renderVideoSection(exercise, container) {
     thumbImg.src = `https://i.ytimg.com/vi/${activeVideo.id}/hqdefault.jpg`;
     thumbImg.alt = activeVideo.title;
     thumbImg.loading = "lazy";
+    thumbImg.addEventListener("error", () => {
+      thumbWrap.classList.add("is-fallback");
+      thumbImg.hidden = true;
+    });
 
     const playPill = document.createElement("span");
     playPill.className = "video-play-pill";
@@ -395,16 +850,27 @@ function renderVideoSection(exercise, container) {
 
     textWrap.append(actionSpan, titleSpan);
     facadeBtn.append(thumbWrap, textWrap);
+
+    const ytLink = createYoutubeLink(activeVideo.url, activeVideo.title, true);
+
     facadeBtn.addEventListener("click", () => {
+      if (navigator.onLine === false) {
+        showToast("Offline: form video requires an internet connection.");
+        if (!container.querySelector(".video-offline-note")) {
+          const offlineNote = document.createElement("p");
+          offlineNote.className = "video-offline-note";
+          offlineNote.textContent =
+            "You appear to be offline. Video embeds will load once your connection returns.";
+          container.appendChild(offlineNote);
+        }
+        return;
+      }
       expandedVideos.add(exercise.id);
       renderVideoSection(exercise, container);
     });
 
-    const linksRow = document.createElement("div");
-    linksRow.className = "video-links-row";
-    linksRow.appendChild(createYoutubeLink(activeVideo.url));
-
-    container.append(facadeBtn, linksRow);
+    inlineRow.append(facadeBtn, ytLink);
+    container.appendChild(inlineRow);
     return;
   }
 
@@ -435,30 +901,89 @@ function renderVideoSection(exercise, container) {
     renderVideoSection(exercise, container);
   });
 
-  linksRow.append(hideBtn, createYoutubeLink(activeVideo.url));
+  linksRow.append(hideBtn, createYoutubeLink(activeVideo.url, activeVideo.title, false));
   container.append(embedFrame, linksRow);
 }
 
-function createYoutubeLink(url) {
+function createYoutubeLink(url, videoTitle, compact = false) {
   const link = document.createElement("a");
   link.className = "youtube-link";
   link.href = url;
   link.target = "_blank";
   link.rel = "noopener";
-  link.textContent = "Open in YouTube ↗";
+  link.textContent = compact ? "YouTube ↗" : "Open in YouTube ↗";
+  link.setAttribute("aria-label", `Open ${videoTitle} in YouTube`);
   return link;
 }
 
-function updateCardCompletion(card, exState) {
-  const allDone = exState.sets.every(Boolean);
-  card.classList.toggle("is-complete", allDone);
+function autoResizeTextarea(el) {
+  el.style.height = "auto";
+  if (el.scrollHeight === 0) return;
+  el.style.height = `${Math.max(44, el.scrollHeight)}px`;
 }
 
-function renderExerciseCard(exercise, index) {
+function formatCollapsedSummary(exercise, exState) {
+  const doneSets = exState.sets.filter(Boolean).length;
+  const prefix = doneSets === exercise.targetSets ? "✓ " : "";
+  const noteSnippet = exState.note.trim() ? ` · "${exState.note.trim().slice(0, 48)}"` : "";
+  return `${prefix}${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteSnippet}`;
+}
+
+function updateAllCardsLiveState() {
+  const nextUpId = getNextUpExerciseId();
+  for (const exercise of activeProgram.exercises) {
+    const card = document.getElementById(`exercise-${exercise.id}`);
+    if (!card) continue;
+    const exState = session.exercises[exercise.id];
+    const doneSets = exState.sets.filter(Boolean).length;
+    const allDone = doneSets === exercise.targetSets;
+    const isNext = !allDone && exercise.id === nextUpId;
+
+    card.classList.toggle("is-complete", allDone);
+    card.classList.toggle("is-next", isNext);
+
+    const setsPill = card.querySelector(".card-sets-pill");
+    if (setsPill) {
+      setsPill.textContent = `${doneSets}/${exercise.targetSets} sets`;
+    }
+
+    const doneBadge = card.querySelector(".done-badge");
+    if (doneBadge) {
+      doneBadge.hidden = !allDone;
+    }
+
+    const nextBadge = card.querySelector(".next-badge");
+    if (nextBadge) {
+      nextBadge.hidden = !isNext;
+    }
+
+    const collapsedSummary = card.querySelector(".collapsed-summary");
+    if (collapsedSummary) {
+      collapsedSummary.textContent = formatCollapsedSummary(exercise, exState);
+    }
+  }
+}
+
+function refreshAfterSetOrWeightChange() {
+  updateAllCardsLiveState();
+  renderProgress();
+  renderQuickJumpStrip();
+  renderProgramSwitcher();
+}
+
+function renderExerciseCard(exercise, index, nextUpId) {
   const exState = session.exercises[exercise.id];
+  const doneSets = exState.sets.filter(Boolean).length;
+  const allDone = doneSets === exercise.targetSets;
+  const isNext = !allDone && exercise.id === nextUpId;
+  const collapsed = isExerciseCollapsed(exercise.id);
+
   const card = document.createElement("article");
+  card.id = `exercise-${exercise.id}`;
   card.className = "exercise-card";
-  updateCardCompletion(card, exState);
+  if (allDone) card.classList.add("is-complete");
+  if (isNext) card.classList.add("is-next");
+  if (collapsed) card.classList.add("is-collapsed");
 
   const header = document.createElement("div");
   header.className = "card-header";
@@ -478,39 +1003,168 @@ function renderExerciseCard(exercise, index) {
   title.textContent = exercise.name;
   titleLine.appendChild(title);
 
+  const nextBadge = document.createElement("span");
+  nextBadge.className = "status-badge next-badge";
+  nextBadge.textContent = "Up Next";
+  nextBadge.hidden = !isNext;
+  titleLine.appendChild(nextBadge);
+
+  const doneBadge = document.createElement("span");
+  doneBadge.className = "status-badge done-badge";
+  doneBadge.textContent = "Done";
+  doneBadge.hidden = !allDone;
+  titleLine.appendChild(doneBadge);
+
   if (exercise.optional) {
     const optBadge = document.createElement("span");
-    optBadge.className = "optional-badge";
+    optBadge.className = "status-badge optional-badge";
     optBadge.textContent = "Optional";
     titleLine.appendChild(optBadge);
   }
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "card-meta-row";
 
   const targetMeta = document.createElement("p");
   targetMeta.className = "target-meta";
   targetMeta.textContent = `${exercise.targetSets} × ${exercise.targetReps} reps · Rest ${exercise.restSeconds}s`;
 
-  titleWrap.append(titleLine, targetMeta);
-  header.append(orderBadge, titleWrap);
+  const setsPill = document.createElement("span");
+  setsPill.className = "card-sets-pill";
+  setsPill.textContent = `${doneSets}/${exercise.targetSets} sets`;
+
+  metaRow.append(targetMeta, setsPill);
+  titleWrap.append(titleLine, metaRow);
+
+  const collapseBtn = document.createElement("button");
+  collapseBtn.type = "button";
+  collapseBtn.className = "card-collapse-btn";
+  collapseBtn.setAttribute("aria-expanded", String(!collapsed));
+  collapseBtn.setAttribute(
+    "aria-label",
+    collapsed ? `Expand ${exercise.name}` : `Collapse ${exercise.name}`,
+  );
+  collapseBtn.textContent = collapsed ? "Expand" : "Collapse";
+
+  header.append(orderBadge, titleWrap, collapseBtn);
   card.appendChild(header);
+
+  const collapsedSummary = document.createElement("p");
+  collapsedSummary.className = "collapsed-summary";
+  collapsedSummary.hidden = !collapsed;
+  collapsedSummary.textContent = formatCollapsedSummary(exercise, exState);
+  card.appendChild(collapsedSummary);
+
+  collapseBtn.addEventListener("click", () => {
+    const nextCollapsed = !card.classList.contains("is-collapsed");
+    card.classList.toggle("is-collapsed", nextCollapsed);
+    collapsedSummary.hidden = !nextCollapsed;
+    collapsedSummary.textContent = formatCollapsedSummary(exercise, exState);
+    collapseBtn.setAttribute("aria-expanded", String(!nextCollapsed));
+    collapseBtn.setAttribute(
+      "aria-label",
+      nextCollapsed ? `Expand ${exercise.name}` : `Collapse ${exercise.name}`,
+    );
+    collapseBtn.textContent = nextCollapsed ? "Expand" : "Collapse";
+    setExerciseCollapsed(exercise.id, nextCollapsed);
+    if (!nextCollapsed) {
+      const noteEl = card.querySelector(".note-input");
+      if (noteEl) {
+        autoResizeTextarea(noteEl);
+      }
+    }
+  });
+
+  const body = document.createElement("div");
+  body.className = "card-body";
+
+  const videoSection = document.createElement("div");
+  videoSection.className = "video-section";
+
+  if (exercise.altVideo) {
+    const swapWrap = document.createElement("div");
+    swapWrap.className = "video-swap-wrap";
+
+    const swapLabel = document.createElement("span");
+    swapLabel.className = "swap-group-label";
+    swapLabel.textContent = "Variation / Machine";
+
+    const swapRow = document.createElement("div");
+    swapRow.className = "video-swap-row";
+    swapRow.setAttribute("role", "group");
+    swapRow.setAttribute("aria-label", `${exercise.name} variation`);
+
+    const primaryBtn = document.createElement("button");
+    primaryBtn.type = "button";
+    primaryBtn.className = "swap-btn";
+    primaryBtn.textContent = exercise.video.label || "Default";
+    primaryBtn.setAttribute("aria-pressed", String(exState.videoMode === "primary"));
+
+    const altBtn = document.createElement("button");
+    altBtn.type = "button";
+    altBtn.className = "swap-btn";
+    altBtn.textContent = exercise.altVideo.label;
+    altBtn.setAttribute("aria-pressed", String(exState.videoMode === "alt"));
+
+    const updateSwapUI = () => {
+      primaryBtn.setAttribute("aria-pressed", String(exState.videoMode === "primary"));
+      altBtn.setAttribute("aria-pressed", String(exState.videoMode === "alt"));
+    };
+
+    primaryBtn.addEventListener("click", () => {
+      if (exState.videoMode !== "primary") {
+        exState.videoMode = "primary";
+        saveSession();
+        updateSwapUI();
+        renderVideoSection(exercise, videoSection);
+      }
+    });
+
+    altBtn.addEventListener("click", () => {
+      if (exState.videoMode !== "alt") {
+        exState.videoMode = "alt";
+        saveSession();
+        updateSwapUI();
+        renderVideoSection(exercise, videoSection);
+      }
+    });
+
+    swapRow.append(primaryBtn, altBtn);
+    swapWrap.append(swapLabel, swapRow);
+    body.appendChild(swapWrap);
+  }
 
   if (exercise.warmup) {
     const warmup = document.createElement("div");
     warmup.className = "warmup-banner";
-    warmup.textContent = `Warm-up: ${exercise.warmup}`;
-    card.appendChild(warmup);
+    const pill = document.createElement("span");
+    pill.className = "warmup-pill";
+    pill.textContent = "Warm-up";
+    const text = document.createElement("span");
+    text.textContent = exercise.warmup;
+    warmup.append(pill, text);
+    body.appendChild(warmup);
   }
 
   const controlsRow = document.createElement("div");
   controlsRow.className = "controls-row";
 
+  const weightRow = document.createElement("div");
+  weightRow.className = "weight-row";
+
   const stepper = document.createElement("div");
   stepper.className = "weight-stepper";
+
+  const stepDisplay = formatWeight(exercise.weightStepKg);
 
   const minusBtn = document.createElement("button");
   minusBtn.type = "button";
   minusBtn.className = "stepper-btn";
-  minusBtn.textContent = "−";
-  minusBtn.setAttribute("aria-label", `Decrease ${exercise.name} weight`);
+  minusBtn.textContent = `−${stepDisplay}`;
+  minusBtn.setAttribute(
+    "aria-label",
+    `Decrease ${exercise.name} weight by ${stepDisplay} kg`,
+  );
 
   const weightInputWrap = document.createElement("label");
   weightInputWrap.className = "weight-input-wrap";
@@ -534,14 +1188,45 @@ function renderExerciseCard(exercise, index) {
   const plusBtn = document.createElement("button");
   plusBtn.type = "button";
   plusBtn.className = "stepper-btn";
-  plusBtn.textContent = "+";
-  plusBtn.setAttribute("aria-label", `Increase ${exercise.name} weight`);
+  plusBtn.textContent = `+${stepDisplay}`;
+  plusBtn.setAttribute(
+    "aria-label",
+    `Increase ${exercise.name} weight by ${stepDisplay} kg`,
+  );
+
+  const weightSubRow = document.createElement("div");
+  weightSubRow.className = "weight-sub-row";
+
+  const unitHint = getExerciseUnitHint(exercise);
+  if (unitHint) {
+    const hintBadge = document.createElement("span");
+    hintBadge.className = "unit-hint-badge";
+    hintBadge.textContent = unitHint;
+    weightSubRow.appendChild(hintBadge);
+  }
+
+  const defaultWeightBtn = document.createElement("button");
+  defaultWeightBtn.type = "button";
+  defaultWeightBtn.className = "default-weight-btn";
+  defaultWeightBtn.textContent = `Default ${formatWeight(exercise.defaultWeightKg)} kg`;
+  defaultWeightBtn.setAttribute(
+    "aria-label",
+    `Reset ${exercise.name} weight to default ${formatWeight(exercise.defaultWeightKg)} kg`,
+  );
+  defaultWeightBtn.hidden = exState.weightKg === exercise.defaultWeightKg;
+  weightSubRow.appendChild(defaultWeightBtn);
+
+  const syncWeightSubRow = () => {
+    defaultWeightBtn.hidden = exState.weightKg === exercise.defaultWeightKg;
+    collapsedSummary.textContent = formatCollapsedSummary(exercise, exState);
+  };
 
   const applyWeight = (nextWeight) => {
     const clamped = Math.min(1000, Math.max(0, roundWeight(nextWeight)));
     exState.weightKg = clamped;
     weightInput.value = formatWeight(clamped);
     saveSession();
+    syncWeightSubRow();
   };
 
   minusBtn.addEventListener("click", () => {
@@ -552,11 +1237,20 @@ function renderExerciseCard(exercise, index) {
     applyWeight(exState.weightKg + exercise.weightStepKg);
   });
 
+  defaultWeightBtn.addEventListener("click", () => {
+    applyWeight(exercise.defaultWeightKg);
+  });
+
+  weightInput.addEventListener("focus", () => {
+    weightInput.select();
+  });
+
   weightInput.addEventListener("input", () => {
     const parsed = Number.parseFloat(weightInput.value);
     if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1000) {
       exState.weightKg = roundWeight(parsed);
       saveSession();
+      syncWeightSubRow();
     }
   });
 
@@ -570,7 +1264,30 @@ function renderExerciseCard(exercise, index) {
   });
 
   stepper.append(minusBtn, weightInputWrap, plusBtn);
-  controlsRow.appendChild(stepper);
+  weightRow.append(stepper, weightSubRow);
+  controlsRow.appendChild(weightRow);
+
+  const setsMetaBar = document.createElement("div");
+  setsMetaBar.className = "sets-meta-bar";
+
+  const repHint = document.createElement("span");
+  repHint.className = "sets-rep-hint";
+  repHint.textContent = `Target: ${exercise.targetReps} reps`;
+
+  const cardRestBtn = document.createElement("button");
+  cardRestBtn.type = "button";
+  cardRestBtn.className = "card-rest-btn";
+  cardRestBtn.textContent = `Rest ${exercise.restSeconds}s`;
+  cardRestBtn.setAttribute(
+    "aria-label",
+    `Start ${exercise.restSeconds} second rest timer for ${exercise.name}`,
+  );
+  cardRestBtn.addEventListener("click", () => {
+    startRestTimer(exercise);
+  });
+
+  setsMetaBar.append(repHint, cardRestBtn);
+  controlsRow.appendChild(setsMetaBar);
 
   const setsRow = document.createElement("div");
   setsRow.className = "sets-row";
@@ -580,6 +1297,10 @@ function renderExerciseCard(exercise, index) {
     setBtn.type = "button";
     setBtn.className = "set-btn";
     setBtn.setAttribute("aria-pressed", String(isDone));
+    setBtn.setAttribute(
+      "aria-label",
+      `${exercise.name}, Set ${setIdx + 1} of ${exercise.targetSets}, target ${exercise.targetReps} reps`,
+    );
     setBtn.textContent = isDone ? `✓ Set ${setIdx + 1}` : `Set ${setIdx + 1}`;
 
     setBtn.addEventListener("click", () => {
@@ -587,9 +1308,15 @@ function renderExerciseCard(exercise, index) {
       exState.sets[setIdx] = nextDone;
       setBtn.setAttribute("aria-pressed", String(nextDone));
       setBtn.textContent = nextDone ? `✓ Set ${setIdx + 1}` : `Set ${setIdx + 1}`;
-      updateCardCompletion(card, exState);
+      if (nextDone) {
+        setBtn.classList.remove("just-checked");
+        void setBtn.offsetWidth;
+        setBtn.classList.add("just-checked");
+      } else {
+        setBtn.classList.remove("just-checked");
+      }
       saveSession();
-      renderProgress();
+      refreshAfterSetOrWeightChange();
       if (nextDone) {
         startRestTimer(exercise);
       }
@@ -599,12 +1326,23 @@ function renderExerciseCard(exercise, index) {
   });
 
   controlsRow.appendChild(setsRow);
-  card.appendChild(controlsRow);
+  body.appendChild(controlsRow);
 
   if (
     (Array.isArray(exercise.cues) && exercise.cues.length > 0) ||
     (Array.isArray(exercise.setupSteps) && exercise.setupSteps.length > 0)
   ) {
+    const details = document.createElement("details");
+    details.className = "cues-details";
+    details.open = Array.isArray(exercise.setupSteps) && exercise.setupSteps.length > 0;
+
+    const summary = document.createElement("summary");
+    summary.className = "cues-summary";
+    summary.textContent =
+      Array.isArray(exercise.setupSteps) && exercise.setupSteps.length > 0
+        ? "Form cues & cable setup"
+        : "Form cues";
+
     const cuesBox = document.createElement("div");
     cuesBox.className = "cues-box";
 
@@ -631,46 +1369,88 @@ function renderExerciseCard(exercise, index) {
       cuesBox.appendChild(ol);
     }
 
-    card.appendChild(cuesBox);
+    details.append(summary, cuesBox);
+    body.appendChild(details);
   }
 
-  const videoSection = document.createElement("div");
-  videoSection.className = "video-section";
   renderVideoSection(exercise, videoSection);
-  card.appendChild(videoSection);
+  body.appendChild(videoSection);
 
-  const noteInput = document.createElement("input");
-  noteInput.type = "text";
+  const noteInput = document.createElement("textarea");
   noteInput.className = "note-input";
+  noteInput.rows = 1;
   noteInput.placeholder = "Notes (seat pin, feel, etc.)";
   noteInput.value = exState.note;
   noteInput.maxLength = 500;
   noteInput.setAttribute("aria-label", `${exercise.name} notes`);
   noteInput.addEventListener("input", () => {
     exState.note = noteInput.value;
+    autoResizeTextarea(noteInput);
     saveSession();
+    collapsedSummary.textContent = formatCollapsedSummary(exercise, exState);
   });
-  card.appendChild(noteInput);
+  body.appendChild(noteInput);
+
+  card.appendChild(body);
+
+  if (exState.note && !collapsed) {
+    window.requestAnimationFrame(() => autoResizeTextarea(noteInput));
+  }
 
   return card;
 }
 
 function renderAllExercises() {
   const fragment = document.createDocumentFragment();
+  const nextUpId = getNextUpExerciseId();
+  let visibleCount = 0;
+
   activeProgram.exercises.forEach((exercise, idx) => {
-    fragment.appendChild(renderExerciseCard(exercise, idx));
+    if (
+      exerciseFilter === "remaining" &&
+      hiddenCompletedInFilter.has(exercise.id)
+    ) {
+      return;
+    }
+    visibleCount += 1;
+    fragment.appendChild(renderExerciseCard(exercise, idx, nextUpId));
   });
+
+  if (visibleCount === 0 && exerciseFilter === "remaining") {
+    const emptyBox = document.createElement("div");
+    emptyBox.className = "empty-filter-state";
+
+    const msg = document.createElement("p");
+    msg.textContent = "No remaining exercises — every exercise in this session is complete.";
+
+    const showAllBtn = document.createElement("button");
+    showAllBtn.type = "button";
+    showAllBtn.className = "show-all-btn";
+    showAllBtn.textContent = "Show All";
+    showAllBtn.addEventListener("click", () => {
+      setExerciseFilter("all");
+    });
+
+    emptyBox.append(msg, showAllBtn);
+    fragment.appendChild(emptyBox);
+  }
+
   elements.exerciseList.replaceChildren(fragment);
+  renderQuickJumpStrip();
 }
 
-function buildCheckinMarkdown() {
-  const { done, total } = countCoreSets();
+function buildCheckinMarkdown(
+  targetProgram = activeProgram,
+  targetSession = session,
+  dateKey = currentDateKey,
+) {
+  const { done, total } = countSets(targetProgram, targetSession);
   const lines = [
-    `### ${currentDateKey} - ${activeProgram.title} (${done}/${total} core sets)`,
+    `### ${dateKey} - ${targetProgram.title} (${done}/${total} core sets)`,
   ];
 
-  for (const exercise of activeProgram.exercises) {
-    const exState = session.exercises[exercise.id];
+  for (const exercise of targetProgram.exercises) {
+    const exState = targetSession.exercises[exercise.id];
     const doneSets = exState.sets.filter(Boolean).length;
     const optionalLabel = exercise.optional ? " *(Optional)*" : "";
     const swapLabel =
@@ -716,6 +1496,73 @@ async function copyTextToClipboard(text) {
   return copied;
 }
 
+function dismissToast() {
+  if (toastTimeoutId !== null) {
+    window.clearTimeout(toastTimeoutId);
+    toastTimeoutId = null;
+  }
+  elements.toastRegion.replaceChildren();
+}
+
+function showToast(message, { actionLabel = null, onAction = null, durationMs = 3600 } = {}) {
+  dismissToast();
+
+  const toast = document.createElement("div");
+  toast.className = "toast";
+
+  const textSpan = document.createElement("span");
+  textSpan.textContent = message;
+  toast.appendChild(textSpan);
+
+  const actions = document.createElement("div");
+  actions.className = "toast-actions";
+
+  if (actionLabel && typeof onAction === "function") {
+    const actionBtn = document.createElement("button");
+    actionBtn.type = "button";
+    actionBtn.className = "toast-action-btn";
+    actionBtn.textContent = actionLabel;
+    actionBtn.addEventListener("click", () => {
+      dismissToast();
+      onAction();
+    });
+    actions.appendChild(actionBtn);
+  }
+
+  const closeBtn = document.createElement("button");
+  closeBtn.type = "button";
+  closeBtn.className = "toast-dismiss-btn";
+  closeBtn.setAttribute("aria-label", "Dismiss notification");
+  closeBtn.textContent = "×";
+  closeBtn.addEventListener("click", dismissToast);
+  actions.appendChild(closeBtn);
+
+  toast.appendChild(actions);
+  elements.toastRegion.appendChild(toast);
+
+  toastTimeoutId = window.setTimeout(dismissToast, durationMs);
+}
+
+async function handleCopyCheckin() {
+  const markdown = buildCheckinMarkdown();
+  const ok = await copyTextToClipboard(markdown);
+
+  if (copyTimeoutId !== null) {
+    window.clearTimeout(copyTimeoutId);
+  }
+
+  elements.copyCheckinBtn.textContent = ok ? "Copied!" : "Copy Failed";
+  elements.copyCheckinBtn.classList.toggle("is-copied", ok);
+  if (ok) {
+    showToast("Check-in Markdown copied to clipboard.");
+  }
+  copyTimeoutId = window.setTimeout(() => {
+    elements.copyCheckinBtn.textContent = "Copy Check-in";
+    elements.copyCheckinBtn.classList.remove("is-copied");
+    copyTimeoutId = null;
+  }, COPY_FEEDBACK_TIMEOUT_MS);
+}
+
 function disarmReset() {
   if (resetTimeoutId !== null) {
     window.clearTimeout(resetTimeoutId);
@@ -726,32 +1573,226 @@ function disarmReset() {
   elements.resetTodayBtn.classList.remove("is-armed");
 }
 
+function scanHistoryEntries() {
+  const keyPattern = new RegExp(
+    `^${escapeRegExp(STORAGE_PREFIX)}:([^:]+):(\\d{4}-\\d{2}-\\d{2})$`,
+  );
+  const entries = [];
+
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const storageKey = window.localStorage.key(i);
+      if (!storageKey) continue;
+      const match = keyPattern.exec(storageKey);
+      if (!match) continue;
+
+      const [, rawProgramId, dateKey] = match;
+      const program = findProgramById(rawProgramId);
+      if (!program || !isValidDateKey(dateKey)) continue;
+
+      let parsed;
+      try {
+        const raw = window.localStorage.getItem(storageKey);
+        if (!raw) continue;
+        parsed = JSON.parse(raw);
+      } catch {
+        continue;
+      }
+
+      if (!isPlainObject(parsed)) continue;
+      const sanitized = sanitizeSession(parsed, program);
+
+      let totalDoneSets = 0;
+      let hasNotes = false;
+      for (const exercise of program.exercises) {
+        const exState = sanitized.exercises[exercise.id];
+        if (!exState) continue;
+        totalDoneSets += exState.sets.filter(Boolean).length;
+        if (exState.note.trim().length > 0) {
+          hasNotes = true;
+        }
+      }
+
+      if (totalDoneSets === 0 && !hasNotes) {
+        continue;
+      }
+
+      entries.push({
+        program,
+        dateKey,
+        session: sanitized,
+        counts: countSets(program, sanitized),
+      });
+    }
+  } catch {
+    return [];
+  }
+
+  entries.sort((a, b) => {
+    const dateCmp = b.dateKey.localeCompare(a.dateKey);
+    if (dateCmp !== 0) return dateCmp;
+    return PROGRAMS.indexOf(a.program) - PROGRAMS.indexOf(b.program);
+  });
+
+  return entries;
+}
+
+function renderHistoryList() {
+  const entries = scanHistoryEntries();
+  if (entries.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "history-empty";
+    empty.textContent =
+      "No logged workout sessions yet. Complete a set or add a note to build your history.";
+    elements.historyList.replaceChildren(empty);
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (const entry of entries) {
+    const card = document.createElement("article");
+    card.className = "history-entry";
+
+    const header = document.createElement("div");
+    header.className = "history-entry-header";
+
+    const title = document.createElement("span");
+    title.className = "history-entry-title";
+    title.textContent = `${formatFriendlyDate(entry.dateKey)} · ${entry.program.title}`;
+
+    const meta = document.createElement("span");
+    meta.className = "history-entry-meta";
+    const optPart =
+      entry.counts.optDone > 0 ? ` + ${entry.counts.optDone} opt` : "";
+    meta.textContent = `${entry.dateKey} · ${entry.counts.done}/${entry.counts.total} core${optPart}`;
+
+    header.append(title, meta);
+    card.appendChild(header);
+
+    const list = document.createElement("ul");
+    list.className = "history-exercise-list";
+    for (const exercise of entry.program.exercises) {
+      const exState = entry.session.exercises[exercise.id];
+      const doneSets = exState.sets.filter(Boolean).length;
+      const trimmedNote = exState.note.trim();
+      if (doneSets === 0 && !trimmedNote) continue;
+
+      const li = document.createElement("li");
+      const swapText =
+        exercise.altVideo && exState.videoMode === "alt"
+          ? ` [${exercise.altVideo.label}]`
+          : "";
+      const noteText = trimmedNote ? ` — ${trimmedNote}` : "";
+      li.textContent = `${exercise.name}${swapText}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteText}`;
+      list.appendChild(li);
+    }
+
+    if (list.childElementCount > 0) {
+      card.appendChild(list);
+    }
+    fragment.appendChild(card);
+  }
+
+  elements.historyList.replaceChildren(fragment);
+}
+
+function setDialogTab(tabName) {
+  const isCheckin = tabName === "checkin";
+  elements.dialogTabCheckin.classList.toggle("is-active", isCheckin);
+  elements.dialogTabCheckin.setAttribute("aria-selected", String(isCheckin));
+  elements.dialogPanelCheckin.hidden = !isCheckin;
+
+  elements.dialogTabHistory.classList.toggle("is-active", !isCheckin);
+  elements.dialogTabHistory.setAttribute("aria-selected", String(!isCheckin));
+  elements.dialogPanelHistory.hidden = isCheckin;
+
+  if (!isCheckin) {
+    renderHistoryList();
+  }
+}
+
+function setDialogFeedback(message) {
+  elements.dialogFeedback.textContent = message;
+}
+
+function openHistoryDialog(initialTab = "checkin") {
+  lastFocusedBeforeDialog = document.activeElement;
+  elements.checkinPreview.textContent = buildCheckinMarkdown();
+  setDialogFeedback("");
+  setDialogTab(initialTab);
+  renderHistoryList();
+  if (typeof elements.historyDialog.showModal === "function") {
+    elements.historyDialog.showModal();
+  }
+}
+
+function closeHistoryDialog() {
+  if (elements.historyDialog.open) {
+    elements.historyDialog.close();
+  }
+}
+
 function renderProgramHeader() {
-  document.title = `${activeProgram.title} — Gym Stuff`;
   elements.title.textContent = activeProgram.title;
-  elements.subtitle.textContent = `${activeProgram.subtitle} · ${activeProgram.durationMinutes}`;
+  elements.subtitle.textContent = activeProgram.subtitle;
+  elements.sessionDuration.textContent = activeProgram.durationMinutes || "";
+  elements.sessionDuration.hidden = !activeProgram.durationMinutes;
+  elements.sessionRestGuide.textContent = activeProgram.restGuide
+    ? `Rest: ${activeProgram.restGuide}`
+    : "";
+  elements.sessionRestGuide.hidden = !activeProgram.restGuide;
+  updateDocumentTitle();
 }
 
 function renderProgramSwitcher() {
+  const restoreTabFocus = Boolean(
+    elements.programSwitcher &&
+      document.activeElement &&
+      elements.programSwitcher.contains(document.activeElement),
+  );
+  let activeBtn = null;
   const fragment = document.createDocumentFragment();
   for (const item of PROGRAMS) {
     const btn = document.createElement("button");
     btn.type = "button";
     const isActive = item.id === activeProgram.id;
     btn.className = isActive ? "program-tab is-active" : "program-tab";
-    btn.textContent = item.shortTitle || item.title;
     if (isActive) {
       btn.setAttribute("aria-current", "page");
+      activeBtn = btn;
     }
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "tab-title";
+    labelSpan.textContent = item.shortTitle || item.title;
+    btn.appendChild(labelSpan);
+
+    const itemSession = isActive
+      ? session
+      : readStoredSessionOnly(item, currentDateKey);
+    if (itemSession) {
+      const { done, total } = countSets(item, itemSession);
+      if (done > 0) {
+        const badge = document.createElement("span");
+        badge.className = done === total && total > 0 ? "tab-badge is-done" : "tab-badge";
+        badge.textContent = done === total && total > 0 ? "✓" : `${done}/${total}`;
+        badge.setAttribute("aria-label", `${done} of ${total} core sets completed`);
+        btn.appendChild(badge);
+      }
+    }
+
     btn.addEventListener("click", () => {
       switchProgram(item);
     });
     fragment.appendChild(btn);
   }
   elements.programSwitcher.replaceChildren(fragment);
+  if (restoreTabFocus && activeBtn) {
+    activeBtn.focus({ preventScroll: true });
+  }
 }
 
-function switchProgram(nextProgram, { updateHash = true } = {}) {
+function switchProgram(nextProgram, { updateHash = true, scrollTop = true } = {}) {
   if (!nextProgram || nextProgram.id === activeProgram.id) return;
 
   activeProgram = nextProgram;
@@ -771,11 +1812,22 @@ function switchProgram(nextProgram, { updateHash = true } = {}) {
   currentDateKey = getLocalDateKey();
   session = loadSession(activeProgram, currentDateKey);
   expandedVideos.clear();
+  exerciseFilter = "all";
+  hiddenCompletedInFilter.clear();
+  updateFilterButtons();
   disarmReset();
   renderProgramHeader();
   renderProgramSwitcher();
   renderProgress();
   renderAllExercises();
+  updateDocumentTitle();
+
+  if (scrollTop) {
+    window.scrollTo({
+      top: 0,
+      behavior: prefersReducedMotion() ? "auto" : "smooth",
+    });
+  }
 }
 
 function handleDayRolloverIfNeeded() {
@@ -784,9 +1836,14 @@ function handleDayRolloverIfNeeded() {
     currentDateKey = latestKey;
     session = loadSession(activeProgram, currentDateKey);
     expandedVideos.clear();
+    exerciseFilter = "all";
+    hiddenCompletedInFilter.clear();
+    updateFilterButtons();
     disarmReset();
+    renderProgramSwitcher();
     renderProgress();
     renderAllExercises();
+    updateDocumentTitle();
   }
 }
 
@@ -796,6 +1853,9 @@ function init() {
   renderProgress();
   renderTimerBanner();
   renderAllExercises();
+  updateDockClearance();
+
+  window.addEventListener("resize", updateDockClearance);
 
   window.addEventListener("hashchange", () => {
     const hashId = window.location.hash.replace(/^#/, "");
@@ -805,25 +1865,86 @@ function init() {
     }
   });
 
+  elements.filterAllBtn.addEventListener("click", () => setExerciseFilter("all"));
+  elements.filterRemainingBtn.addEventListener("click", () =>
+    setExerciseFilter("remaining"),
+  );
+
+  elements.restSoundToggle.addEventListener("click", () => {
+    prefs.soundEnabled = !prefs.soundEnabled;
+    savePrefs();
+    if (prefs.soundEnabled) {
+      unlockAudio();
+    }
+    renderSoundToggle();
+  });
+
   elements.restMinus.addEventListener("click", () => adjustRestTimer(-15));
   elements.restPlus.addEventListener("click", () => adjustRestTimer(30));
   elements.restDismiss.addEventListener("click", dismissRestTimer);
 
-  elements.copyCheckinBtn.addEventListener("click", async () => {
+  elements.copyCheckinBtn.addEventListener("click", handleCopyCheckin);
+  elements.heroCopyCheckinBtn.addEventListener("click", handleCopyCheckin);
+
+  elements.historyBtn.addEventListener("click", () => openHistoryDialog("checkin"));
+  elements.historyCloseBtn.addEventListener("click", closeHistoryDialog);
+
+  elements.dialogTabCheckin.addEventListener("click", () => {
+    setDialogFeedback("");
+    setDialogTab("checkin");
+  });
+  elements.dialogTabHistory.addEventListener("click", () => {
+    setDialogFeedback("");
+    setDialogTab("history");
+  });
+
+  elements.dialogCopyBtn.addEventListener("click", async () => {
+    const ok = await copyTextToClipboard(buildCheckinMarkdown());
+    setDialogFeedback(
+      ok ? "Copied check-in Markdown to clipboard." : "Unable to copy to clipboard.",
+    );
+  });
+
+  elements.dialogShareBtn.addEventListener("click", async () => {
     const markdown = buildCheckinMarkdown();
-    const ok = await copyTextToClipboard(markdown);
-
-    if (copyTimeoutId !== null) {
-      window.clearTimeout(copyTimeoutId);
+    if (typeof navigator.share === "function") {
+      try {
+        await navigator.share({
+          title: `${activeProgram.title} (${currentDateKey})`,
+          text: markdown,
+        });
+        setDialogFeedback("Check-in shared.");
+        return;
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return;
+        }
+      }
     }
+    const ok = await copyTextToClipboard(markdown);
+    setDialogFeedback(
+      ok
+        ? "Sharing unavailable here — copied check-in to clipboard."
+        : "Unable to share or copy check-in.",
+    );
+  });
 
-    elements.copyCheckinBtn.textContent = ok ? "Copied!" : "Copy Failed";
-    elements.copyCheckinBtn.classList.toggle("is-copied", ok);
-    copyTimeoutId = window.setTimeout(() => {
-      elements.copyCheckinBtn.textContent = "Copy Check-in";
-      elements.copyCheckinBtn.classList.remove("is-copied");
-      copyTimeoutId = null;
-    }, COPY_FEEDBACK_TIMEOUT_MS);
+  elements.historyDialog.addEventListener("click", (event) => {
+    if (event.target === elements.historyDialog) {
+      closeHistoryDialog();
+    }
+  });
+
+  elements.historyDialog.addEventListener("close", () => {
+    if (
+      lastFocusedBeforeDialog &&
+      typeof lastFocusedBeforeDialog.focus === "function"
+    ) {
+      lastFocusedBeforeDialog.focus();
+    } else {
+      elements.historyBtn.focus();
+    }
+    lastFocusedBeforeDialog = null;
   });
 
   elements.resetTodayBtn.addEventListener("click", () => {
@@ -836,12 +1957,68 @@ function init() {
     }
 
     disarmReset();
-    clearSavedSession();
+
+    let hadSavedEntry = false;
+    try {
+      hadSavedEntry =
+        window.localStorage.getItem(getStorageKey(activeProgram.id, currentDateKey)) !==
+        null;
+    } catch {
+      hadSavedEntry = false;
+    }
+
+    const undoSnapshot = {
+      programId: activeProgram.id,
+      programTitle: activeProgram.title,
+      dateKey: currentDateKey,
+      sessionSnapshot: cloneSessionData(session),
+      hadSavedEntry,
+    };
+
     session = createDefaultSession(activeProgram);
+    saveSession();
     expandedVideos.clear();
+    clearCollapsedForCurrentSession();
+    exerciseFilter = "all";
+    hiddenCompletedInFilter.clear();
+    updateFilterButtons();
     dismissRestTimer();
+    renderProgramSwitcher();
     renderProgress();
     renderAllExercises();
+    announceSr(`${activeProgram.title} session reset for today.`);
+
+    showToast(`${activeProgram.title} reset for today.`, {
+      actionLabel: "Undo",
+      durationMs: UNDO_TOAST_TIMEOUT_MS,
+      onAction: () => {
+        try {
+          const key = getStorageKey(undoSnapshot.programId, undoSnapshot.dateKey);
+          if (undoSnapshot.hadSavedEntry) {
+            window.localStorage.setItem(
+              key,
+              JSON.stringify(undoSnapshot.sessionSnapshot),
+            );
+          } else {
+            window.localStorage.removeItem(key);
+          }
+        } catch {
+        }
+
+        if (
+          activeProgram.id === undoSnapshot.programId &&
+          currentDateKey === undoSnapshot.dateKey
+        ) {
+          session = sanitizeSession(undoSnapshot.sessionSnapshot, activeProgram);
+          renderProgramSwitcher();
+          renderProgress();
+          renderAllExercises();
+        } else {
+          renderProgramSwitcher();
+        }
+        announceSr(`Restored ${undoSnapshot.programTitle} session.`);
+      },
+    });
   });
 
   document.addEventListener("visibilitychange", () => {

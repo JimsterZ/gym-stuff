@@ -7,6 +7,7 @@
       content="width=device-width, initial-scale=1, viewport-fit=cover"
     />
     <meta name="theme-color" content="#0b0d11" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
     <meta
       name="apple-mobile-web-app-status-bar-style"
@@ -20,6 +21,8 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
+    <a class="skip-link" href="#exercise-list">Skip to exercises</a>
+
     <header class="top-bar">
       <div class="top-bar-inner">
         <nav
@@ -28,15 +31,10 @@
           aria-label="Workout programs"
         ></nav>
         <div class="header-row">
-          <div class="title-group">
-            <h1 id="workout-title" class="workout-title">Push Session</h1>
-            <p id="workout-subtitle" class="workout-subtitle">
-              Chest, Shoulders, Triceps
-            </p>
-          </div>
+          <h1 id="workout-title" class="workout-title">Push Session</h1>
           <div class="progress-badge" aria-live="polite">
             <span id="sets-counter" class="sets-counter">0 / 15 sets</span>
-            <span id="session-date" class="session-date"></span>
+            <span id="sets-optional-pill" class="sets-optional-pill" hidden>+0 opt</span>
           </div>
         </div>
         <div
@@ -50,58 +48,201 @@
         >
           <div id="progress-fill" class="progress-fill"></div>
         </div>
+      </div>
+    </header>
+
+    <main id="main-content" class="main-shell">
+      <section id="session-hero" class="session-hero" aria-label="Session overview">
+        <div class="hero-top-row">
+          <div class="hero-title-meta">
+            <p id="workout-subtitle" class="workout-subtitle">
+              Chest, Shoulders, Triceps
+            </p>
+            <div class="hero-meta-pills">
+              <span id="session-duration" class="meta-pill">45-55 min</span>
+              <span id="session-rest-guide" class="meta-pill meta-pill-muted"></span>
+            </div>
+          </div>
+          <time id="session-date" class="session-date"></time>
+        </div>
+
+        <div id="completion-banner" class="completion-banner" hidden>
+          <div class="completion-banner-text">
+            <strong>All Core Sets Complete!</strong>
+            <span id="completion-banner-detail">Great session — ready to log your check-in.</span>
+          </div>
+          <button type="button" id="hero-copy-checkin-btn" class="hero-copy-btn">
+            Copy Check-in
+          </button>
+        </div>
+
+        <div class="hero-nav-row">
+          <div class="filter-group" role="group" aria-label="Filter exercises">
+            <button
+              type="button"
+              id="filter-all-btn"
+              class="filter-pill is-active"
+              aria-pressed="true"
+            >
+              All
+            </button>
+            <button
+              type="button"
+              id="filter-remaining-btn"
+              class="filter-pill"
+              aria-pressed="false"
+            >
+              Remaining
+            </button>
+          </div>
+          <nav
+            id="quick-jump-strip"
+            class="quick-jump-strip"
+            aria-label="Jump to exercise"
+          ></nav>
+        </div>
+      </section>
+
+      <section id="exercise-list" class="exercise-list" aria-label="Exercises"></section>
+    </main>
+
+    <div id="toast-region" class="toast-region" role="status" aria-live="polite" aria-atomic="true"></div>
+    <div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+    <div id="bottom-dock" class="bottom-dock">
+      <div class="bottom-dock-inner">
         <div
           id="rest-banner"
           class="rest-banner"
           hidden
-          role="status"
-          aria-live="polite"
+          role="region"
+          aria-label="Rest timer"
         >
-          <div class="rest-info">
-            <span id="rest-time" class="rest-time">02:00</span>
-            <span id="rest-label" class="rest-label">Rest</span>
+          <div class="rest-progress-track" aria-hidden="true">
+            <div id="rest-progress-fill" class="rest-progress-fill"></div>
           </div>
-          <div class="rest-actions">
-            <button
-              type="button"
-              id="rest-minus"
-              class="rest-btn"
-              aria-label="Subtract 15 seconds"
-            >
-              -15s
-            </button>
-            <button
-              type="button"
-              id="rest-plus"
-              class="rest-btn"
-              aria-label="Add 30 seconds"
-            >
-              +30s
-            </button>
-            <button
-              type="button"
-              id="rest-dismiss"
-              class="rest-btn rest-btn-dismiss"
-            >
-              Dismiss
-            </button>
+          <div class="rest-banner-body">
+            <div class="rest-top-row">
+              <div class="rest-info">
+                <span id="rest-time" class="rest-time" aria-live="off">02:00</span>
+                <span id="rest-label" class="rest-label">Rest</span>
+              </div>
+              <button
+                type="button"
+                id="rest-sound-toggle"
+                class="rest-btn rest-sound-btn"
+                aria-pressed="true"
+                aria-label="Rest timer sound on"
+              >
+                Sound On
+              </button>
+            </div>
+            <div class="rest-actions">
+              <button
+                type="button"
+                id="rest-minus"
+                class="rest-btn"
+                aria-label="Subtract 15 seconds"
+              >
+                -15s
+              </button>
+              <button
+                type="button"
+                id="rest-plus"
+                class="rest-btn"
+                aria-label="Add 30 seconds"
+              >
+                +30s
+              </button>
+              <button
+                type="button"
+                id="rest-dismiss"
+                class="rest-btn rest-btn-dismiss"
+              >
+                Dismiss
+              </button>
+            </div>
           </div>
         </div>
       </div>
-    </header>
 
-    <main id="exercise-list" class="exercise-list" aria-label="Exercises"></main>
+      <footer class="bottom-bar">
+        <div class="bottom-bar-inner">
+          <button type="button" id="copy-checkin-btn" class="action-btn primary-btn">
+            Copy Check-in
+          </button>
+          <button type="button" id="history-btn" class="action-btn secondary-btn">
+            History
+          </button>
+          <button type="button" id="reset-today-btn" class="action-btn danger-btn">
+            Reset Today
+          </button>
+        </div>
+      </footer>
+    </div>
 
-    <footer class="bottom-bar">
-      <div class="bottom-bar-inner">
-        <button type="button" id="copy-checkin-btn" class="action-btn primary-btn">
-          Copy Check-in
-        </button>
-        <button type="button" id="reset-today-btn" class="action-btn danger-btn">
-          Reset Today
-        </button>
+    <dialog id="history-dialog" class="history-dialog" aria-labelledby="history-dialog-title">
+      <div class="dialog-shell">
+        <header class="dialog-header">
+          <h2 id="history-dialog-title" class="dialog-title">Session History &amp; Check-in</h2>
+          <button
+            type="button"
+            id="history-close-btn"
+            class="dialog-close-btn"
+            aria-label="Close dialog"
+          >
+            Close
+          </button>
+        </header>
+
+        <div class="dialog-tabs" role="tablist" aria-label="Dialog views">
+          <button
+            type="button"
+            id="dialog-tab-checkin"
+            class="dialog-tab is-active"
+            role="tab"
+            aria-selected="true"
+            aria-controls="dialog-panel-checkin"
+          >
+            Today's Check-in
+          </button>
+          <button
+            type="button"
+            id="dialog-tab-history"
+            class="dialog-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="dialog-panel-history"
+          >
+            Past Sessions
+          </button>
+        </div>
+
+        <div
+          id="dialog-feedback"
+          class="dialog-feedback"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+        ></div>
+
+        <div id="dialog-panel-checkin" class="dialog-panel" role="tabpanel" aria-labelledby="dialog-tab-checkin">
+          <pre id="checkin-preview" class="checkin-preview"></pre>
+          <div class="dialog-actions-row">
+            <button type="button" id="dialog-copy-btn" class="action-btn primary-btn">
+              Copy Markdown
+            </button>
+            <button type="button" id="dialog-share-btn" class="action-btn secondary-btn">
+              Share
+            </button>
+          </div>
+        </div>
+
+        <div id="dialog-panel-history" class="dialog-panel" role="tabpanel" aria-labelledby="dialog-tab-history" hidden>
+          <div id="history-list" class="history-list"></div>
+        </div>
       </div>
-    </footer>
+    </dialog>
 
     <script type="module" src="app.js"></script>
   </body>
