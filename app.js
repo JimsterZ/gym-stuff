@@ -18,6 +18,7 @@ const elements = {
   sessionRestGuide: document.getElementById("session-rest-guide"),
   setsCounter: document.getElementById("sets-counter"),
   setsOptionalPill: document.getElementById("sets-optional-pill"),
+  sessionDateBtn: document.getElementById("session-date-btn"),
   sessionDate: document.getElementById("session-date"),
   progressTrack: document.getElementById("progress-track"),
   progressFill: document.getElementById("progress-fill"),
@@ -45,13 +46,22 @@ const elements = {
   historyDialog: document.getElementById("history-dialog"),
   historyCloseBtn: document.getElementById("history-close-btn"),
   dialogTabCheckin: document.getElementById("dialog-tab-checkin"),
+  dialogTabCalendar: document.getElementById("dialog-tab-calendar"),
   dialogTabHistory: document.getElementById("dialog-tab-history"),
   dialogFeedback: document.getElementById("dialog-feedback"),
   dialogPanelCheckin: document.getElementById("dialog-panel-checkin"),
+  dialogPanelCalendar: document.getElementById("dialog-panel-calendar"),
   dialogPanelHistory: document.getElementById("dialog-panel-history"),
   checkinPreview: document.getElementById("checkin-preview"),
   dialogCopyBtn: document.getElementById("dialog-copy-btn"),
   dialogShareBtn: document.getElementById("dialog-share-btn"),
+  calendarPrevBtn: document.getElementById("calendar-prev-btn"),
+  calendarNextBtn: document.getElementById("calendar-next-btn"),
+  calendarTodayBtn: document.getElementById("calendar-today-btn"),
+  calendarMonthLabel: document.getElementById("calendar-month-label"),
+  calendarMonthStats: document.getElementById("calendar-month-stats"),
+  calendarGrid: document.getElementById("calendar-grid"),
+  calendarDayDetail: document.getElementById("calendar-day-detail"),
   historyList: document.getElementById("history-list"),
 };
 
@@ -69,6 +79,9 @@ let copyTimeoutId = null;
 let toastTimeoutId = null;
 let audioCtx = null;
 let lastFocusedBeforeDialog = null;
+let calendarYear = Number(currentDateKey.slice(0, 4));
+let calendarMonth = Number(currentDateKey.slice(5, 7)) - 1;
+let selectedCalendarDateKey = currentDateKey;
 
 function prefersReducedMotion() {
   return Boolean(
@@ -245,7 +258,17 @@ function createDefaultSession(targetProgram) {
   for (const exercise of targetProgram.exercises) {
     exercises[exercise.id] = createDefaultExerciseState(exercise);
   }
-  return { exercises };
+  return {
+    exercises,
+    startedAt: null,
+    completedAt: null,
+  };
+}
+
+function sanitizeIsoTimestamp(value) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
 }
 
 function sanitizeSession(raw, targetProgram) {
@@ -253,6 +276,9 @@ function sanitizeSession(raw, targetProgram) {
   if (!isPlainObject(raw)) {
     return defaults;
   }
+
+  defaults.startedAt = sanitizeIsoTimestamp(raw.startedAt);
+  defaults.completedAt = sanitizeIsoTimestamp(raw.completedAt);
 
   const rawExercises = isPlainObject(raw.exercises) ? raw.exercises : {};
 
@@ -365,7 +391,31 @@ function loadSession(targetProgram, dateKey) {
   return seeded;
 }
 
+function syncSessionLifecycleTimestamps(targetProgram = activeProgram, targetSession = session) {
+  const { done, total, optDone } = countSets(targetProgram, targetSession);
+  const anySetDone = done + optDone > 0;
+  const allCoreDone = total > 0 && done === total;
+  const nowIso = new Date().toISOString();
+
+  if (anySetDone) {
+    if (!targetSession.startedAt) {
+      targetSession.startedAt = nowIso;
+    }
+  } else {
+    targetSession.startedAt = null;
+  }
+
+  if (allCoreDone) {
+    if (!targetSession.completedAt) {
+      targetSession.completedAt = nowIso;
+    }
+  } else {
+    targetSession.completedAt = null;
+  }
+}
+
 function saveSession() {
+  syncSessionLifecycleTimestamps(activeProgram, session);
   try {
     window.localStorage.setItem(
       getStorageKey(activeProgram.id, currentDateKey),
@@ -1617,11 +1667,13 @@ function scanHistoryEntries() {
         continue;
       }
 
+      const counts = countSets(program, sanitized);
       entries.push({
         program,
         dateKey,
         session: sanitized,
-        counts: countSets(program, sanitized),
+        counts,
+        status: counts.total > 0 && counts.done === counts.total ? "completed" : "started",
       });
     }
   } catch {
@@ -1696,17 +1748,281 @@ function renderHistoryList() {
   elements.historyList.replaceChildren(fragment);
 }
 
+function formatShortTime(isoString) {
+  if (!isoString) return "";
+  const dt = new Date(isoString);
+  if (Number.isNaN(dt.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      hour: "numeric",
+      minute: "2-digit",
+    }).format(dt);
+  } catch {
+    return "";
+  }
+}
+
+function formatMonthYear(year, monthIndex) {
+  const dt = new Date(year, monthIndex, 1);
+  try {
+    return new Intl.DateTimeFormat(undefined, {
+      month: "long",
+      year: "numeric",
+    }).format(dt);
+  } catch {
+    return `${year}-${String(monthIndex + 1).padStart(2, "0")}`;
+  }
+}
+
+function buildDateKey(year, monthIndex, day) {
+  return `${year}-${String(monthIndex + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+function getProgramCalendarClass(programId) {
+  const normalized = String(programId || "").toLowerCase();
+  if (normalized === "push") return "cal-badge-push";
+  if (normalized === "pull") return "cal-badge-pull";
+  if (normalized === "legs") return "cal-badge-legs";
+  return "cal-badge-push";
+}
+
+function renderCalendarDayDetail(dateKey, entriesForDay) {
+  const fragment = document.createDocumentFragment();
+
+  const header = document.createElement("div");
+  header.className = "calendar-detail-header";
+
+  const heading = document.createElement("h3");
+  heading.className = "calendar-detail-date";
+  heading.textContent = formatFriendlyDate(dateKey);
+
+  const iso = document.createElement("span");
+  iso.className = "calendar-detail-iso";
+  iso.textContent = dateKey === currentDateKey ? `${dateKey} · Today` : dateKey;
+
+  header.append(heading, iso);
+  fragment.appendChild(header);
+
+  if (!entriesForDay || entriesForDay.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "calendar-detail-empty";
+    empty.textContent = "Rest day — no workout logged.";
+    fragment.appendChild(empty);
+    elements.calendarDayDetail.replaceChildren(fragment);
+    return;
+  }
+
+  const list = document.createElement("div");
+  list.className = "calendar-detail-list";
+
+  for (const entry of entriesForDay) {
+    const card = document.createElement("article");
+    card.className = "calendar-detail-card";
+
+    const top = document.createElement("div");
+    top.className = "calendar-detail-card-top";
+
+    const titleWrap = document.createElement("div");
+    titleWrap.className = "calendar-detail-title-wrap";
+
+    const dot = document.createElement("span");
+    dot.className = `cal-dot cal-type-${entry.program.id.toLowerCase()}`;
+    dot.setAttribute("aria-hidden", "true");
+
+    const title = document.createElement("span");
+    title.className = "calendar-detail-program";
+    title.textContent = entry.program.title;
+
+    const statusPill = document.createElement("span");
+    statusPill.className =
+      entry.status === "completed"
+        ? "calendar-status-pill is-completed"
+        : "calendar-status-pill is-started";
+    statusPill.textContent =
+      entry.status === "completed" ? "Completed" : "In Progress";
+
+    titleWrap.append(dot, title, statusPill);
+
+    const meta = document.createElement("span");
+    meta.className = "calendar-detail-meta";
+    const optPart =
+      entry.counts.optDone > 0 ? ` + ${entry.counts.optDone} opt` : "";
+    const timeLabel = entry.session.completedAt
+      ? ` · Finished ${formatShortTime(entry.session.completedAt)}`
+      : entry.session.startedAt
+        ? ` · Started ${formatShortTime(entry.session.startedAt)}`
+        : "";
+    meta.textContent = `${entry.counts.done}/${entry.counts.total} core${optPart}${timeLabel}`;
+
+    top.append(titleWrap, meta);
+    card.appendChild(top);
+
+    const exList = document.createElement("ul");
+    exList.className = "history-exercise-list";
+    for (const exercise of entry.program.exercises) {
+      const exState = entry.session.exercises[exercise.id];
+      const doneSets = exState.sets.filter(Boolean).length;
+      const trimmedNote = exState.note.trim();
+      if (doneSets === 0 && !trimmedNote) continue;
+
+      const li = document.createElement("li");
+      const noteText = trimmedNote ? ` — ${trimmedNote}` : "";
+      li.textContent = `${exercise.name}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteText}`;
+      exList.appendChild(li);
+    }
+
+    if (exList.childElementCount > 0) {
+      card.appendChild(exList);
+    }
+
+    list.appendChild(card);
+  }
+
+  fragment.appendChild(list);
+  elements.calendarDayDetail.replaceChildren(fragment);
+}
+
+function renderCalendar() {
+  const entries = scanHistoryEntries();
+  const entriesByDate = new Map();
+  for (const entry of entries) {
+    const existing = entriesByDate.get(entry.dateKey);
+    if (existing) {
+      existing.push(entry);
+    } else {
+      entriesByDate.set(entry.dateKey, [entry]);
+    }
+  }
+
+  const todayYear = Number(currentDateKey.slice(0, 4));
+  const todayMonth = Number(currentDateKey.slice(5, 7)) - 1;
+  const isCurrentMonth = calendarYear === todayYear && calendarMonth === todayMonth;
+
+  elements.calendarMonthLabel.textContent = formatMonthYear(calendarYear, calendarMonth);
+  elements.calendarTodayBtn.hidden = isCurrentMonth;
+
+  const monthPrefix = `${calendarYear}-${String(calendarMonth + 1).padStart(2, "0")}-`;
+  let monthWorkouts = 0;
+  let monthCompleted = 0;
+  for (const entry of entries) {
+    if (!entry.dateKey.startsWith(monthPrefix)) continue;
+    monthWorkouts += 1;
+    if (entry.status === "completed") {
+      monthCompleted += 1;
+    }
+  }
+
+  if (monthWorkouts === 0) {
+    elements.calendarMonthStats.textContent = "0 workouts this month";
+  } else {
+    const workoutWord = monthWorkouts === 1 ? "workout" : "workouts";
+    elements.calendarMonthStats.textContent = `${monthWorkouts} ${workoutWord} (${monthCompleted} completed)`;
+  }
+
+  const firstOfMonth = new Date(calendarYear, calendarMonth, 1);
+  const startWeekday = (firstOfMonth.getDay() + 6) % 7; // Monday = 0 .. Sunday = 6
+  const daysInMonth = new Date(calendarYear, calendarMonth + 1, 0).getDate();
+
+  if (!selectedCalendarDateKey.startsWith(monthPrefix)) {
+    selectedCalendarDateKey = isCurrentMonth
+      ? currentDateKey
+      : buildDateKey(calendarYear, calendarMonth, 1);
+  }
+
+  const fragment = document.createDocumentFragment();
+  for (let i = 0; i < startWeekday; i += 1) {
+    const spacer = document.createElement("div");
+    spacer.className = "calendar-spacer";
+    spacer.setAttribute("aria-hidden", "true");
+    fragment.appendChild(spacer);
+  }
+
+  for (let day = 1; day <= daysInMonth; day += 1) {
+    const dateKey = buildDateKey(calendarYear, calendarMonth, day);
+    const dayEntries = entriesByDate.get(dateKey) || [];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "calendar-day";
+    btn.dataset.date = dateKey;
+    if (dateKey === currentDateKey) btn.classList.add("is-today");
+    if (dateKey === selectedCalendarDateKey) btn.classList.add("is-selected");
+    btn.setAttribute("aria-pressed", String(dateKey === selectedCalendarDateKey));
+
+    const summaryText =
+      dayEntries.length > 0
+        ? dayEntries
+            .map(
+              (entry) =>
+                `${entry.program.shortTitle || entry.program.title} (${entry.status})`,
+            )
+            .join(", ")
+        : "Rest day";
+    btn.setAttribute("aria-label", `${formatFriendlyDate(dateKey)}: ${summaryText}`);
+
+    const num = document.createElement("span");
+    num.className = "calendar-day-num";
+    num.textContent = String(day);
+    btn.appendChild(num);
+
+    if (dayEntries.length > 0) {
+      const badges = document.createElement("span");
+      badges.className = "calendar-day-badges";
+      for (const entry of dayEntries) {
+        const badge = document.createElement("span");
+        const typeClass = getProgramCalendarClass(entry.program.id);
+        const statusClass =
+          entry.status === "completed" ? "is-completed" : "is-started";
+        badge.className = `cal-badge ${typeClass} ${statusClass}`;
+        const shortName = entry.program.shortTitle || entry.program.title;
+        badge.textContent =
+          entry.status === "completed" ? `${shortName}✓` : shortName;
+        badges.appendChild(badge);
+      }
+      btn.appendChild(badges);
+    }
+
+    btn.addEventListener("click", () => {
+      selectedCalendarDateKey = dateKey;
+      renderCalendar();
+    });
+
+    fragment.appendChild(btn);
+  }
+
+  elements.calendarGrid.replaceChildren(fragment);
+  renderCalendarDayDetail(
+    selectedCalendarDateKey,
+    entriesByDate.get(selectedCalendarDateKey) || [],
+  );
+}
+
+function shiftCalendarMonth(delta) {
+  const next = new Date(calendarYear, calendarMonth + delta, 1);
+  calendarYear = next.getFullYear();
+  calendarMonth = next.getMonth();
+  renderCalendar();
+}
+
 function setDialogTab(tabName) {
   const isCheckin = tabName === "checkin";
+  const isCalendar = tabName === "calendar";
+  const isHistory = tabName === "history";
+
   elements.dialogTabCheckin.classList.toggle("is-active", isCheckin);
   elements.dialogTabCheckin.setAttribute("aria-selected", String(isCheckin));
   elements.dialogPanelCheckin.hidden = !isCheckin;
 
-  elements.dialogTabHistory.classList.toggle("is-active", !isCheckin);
-  elements.dialogTabHistory.setAttribute("aria-selected", String(!isCheckin));
-  elements.dialogPanelHistory.hidden = isCheckin;
+  elements.dialogTabCalendar.classList.toggle("is-active", isCalendar);
+  elements.dialogTabCalendar.setAttribute("aria-selected", String(isCalendar));
+  elements.dialogPanelCalendar.hidden = !isCalendar;
 
-  if (!isCheckin) {
+  elements.dialogTabHistory.classList.toggle("is-active", isHistory);
+  elements.dialogTabHistory.setAttribute("aria-selected", String(isHistory));
+  elements.dialogPanelHistory.hidden = !isHistory;
+
+  if (isCalendar) {
+    renderCalendar();
+  } else if (isHistory) {
     renderHistoryList();
   }
 }
@@ -1718,6 +2034,9 @@ function setDialogFeedback(message) {
 function openHistoryDialog(initialTab = "checkin") {
   lastFocusedBeforeDialog = document.activeElement;
   elements.checkinPreview.textContent = buildCheckinMarkdown();
+  calendarYear = Number(currentDateKey.slice(0, 4));
+  calendarMonth = Number(currentDateKey.slice(5, 7)) - 1;
+  selectedCalendarDateKey = currentDateKey;
   setDialogFeedback("");
   setDialogTab(initialTab);
   renderHistoryList();
@@ -1887,15 +2206,33 @@ function init() {
   elements.heroCopyCheckinBtn.addEventListener("click", handleCopyCheckin);
 
   elements.historyBtn.addEventListener("click", () => openHistoryDialog("checkin"));
+  if (elements.sessionDateBtn) {
+    elements.sessionDateBtn.addEventListener("click", () =>
+      openHistoryDialog("calendar"),
+    );
+  }
   elements.historyCloseBtn.addEventListener("click", closeHistoryDialog);
 
   elements.dialogTabCheckin.addEventListener("click", () => {
     setDialogFeedback("");
     setDialogTab("checkin");
   });
+  elements.dialogTabCalendar.addEventListener("click", () => {
+    setDialogFeedback("");
+    setDialogTab("calendar");
+  });
   elements.dialogTabHistory.addEventListener("click", () => {
     setDialogFeedback("");
     setDialogTab("history");
+  });
+
+  elements.calendarPrevBtn.addEventListener("click", () => shiftCalendarMonth(-1));
+  elements.calendarNextBtn.addEventListener("click", () => shiftCalendarMonth(1));
+  elements.calendarTodayBtn.addEventListener("click", () => {
+    calendarYear = Number(currentDateKey.slice(0, 4));
+    calendarMonth = Number(currentDateKey.slice(5, 7)) - 1;
+    selectedCalendarDateKey = currentDateKey;
+    renderCalendar();
   });
 
   elements.dialogCopyBtn.addEventListener("click", async () => {

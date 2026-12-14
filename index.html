@@ -63,7 +63,16 @@
               <span id="session-rest-guide" class="meta-pill meta-pill-muted"></span>
             </div>
           </div>
-          <time id="session-date" class="session-date"></time>
+          <button
+            type="button"
+            id="session-date-btn"
+            class="session-date-btn"
+            aria-label="Open workout calendar"
+            title="View workout calendar"
+          >
+            <span class="session-date-icon" aria-hidden="true">&#x1F4C5;</span>
+            <time id="session-date" class="session-date"></time>
+          </button>
         </div>
 
         <div id="completion-banner" class="completion-banner" hidden>
@@ -204,7 +213,17 @@
             aria-selected="true"
             aria-controls="dialog-panel-checkin"
           >
-            Today's Check-in
+            Check-in
+          </button>
+          <button
+            type="button"
+            id="dialog-tab-calendar"
+            class="dialog-tab"
+            role="tab"
+            aria-selected="false"
+            aria-controls="dialog-panel-calendar"
+          >
+            Calendar
           </button>
           <button
             type="button"
@@ -214,7 +233,7 @@
             aria-selected="false"
             aria-controls="dialog-panel-history"
           >
-            Past Sessions
+            History
           </button>
         </div>
 
@@ -236,6 +255,60 @@
               Share
             </button>
           </div>
+        </div>
+
+        <div id="dialog-panel-calendar" class="dialog-panel" role="tabpanel" aria-labelledby="dialog-tab-calendar" hidden>
+          <div class="calendar-controls">
+            <button
+              type="button"
+              id="calendar-prev-btn"
+              class="calendar-nav-btn"
+              aria-label="Previous month"
+            >
+              &lsaquo;
+            </button>
+            <div class="calendar-month-wrap">
+              <span id="calendar-month-label" class="calendar-month-label"></span>
+              <button
+                type="button"
+                id="calendar-today-btn"
+                class="calendar-today-btn"
+                hidden
+              >
+                Today
+              </button>
+            </div>
+            <button
+              type="button"
+              id="calendar-next-btn"
+              class="calendar-nav-btn"
+              aria-label="Next month"
+            >
+              &rsaquo;
+            </button>
+          </div>
+
+          <div class="calendar-summary-row">
+            <span id="calendar-month-stats" class="calendar-month-stats"></span>
+            <div class="calendar-legend" aria-label="Workout types">
+              <span class="cal-legend-item"><span class="cal-dot cal-type-push"></span>Push</span>
+              <span class="cal-legend-item"><span class="cal-dot cal-type-pull"></span>Pull</span>
+              <span class="cal-legend-item"><span class="cal-dot cal-type-legs"></span>Legs</span>
+            </div>
+          </div>
+
+          <div class="calendar-weekdays" aria-hidden="true">
+            <span>Mon</span>
+            <span>Tue</span>
+            <span>Wed</span>
+            <span>Thu</span>
+            <span>Fri</span>
+            <span>Sat</span>
+            <span>Sun</span>
+          </div>
+          <div id="calendar-grid" class="calendar-grid" role="grid" aria-label="Workout calendar"></div>
+
+          <section id="calendar-day-detail" class="calendar-day-detail" aria-live="polite"></section>
         </div>
 
         <div id="dialog-panel-history" class="dialog-panel" role="tabpanel" aria-labelledby="dialog-tab-history" hidden>

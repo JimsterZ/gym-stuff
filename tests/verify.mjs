@@ -1107,6 +1107,101 @@ async function testGroup7LayoutAndAccessibility(browser, baseUrl) {
   }
 }
 
+async function testGroup8WorkoutCalendar(browser, baseUrl) {
+  await withPage(browser, { viewport: { width: 320, height: 568 } }, async (page) => {
+    const todayKey = getLocalDateKey();
+    const yesterdayKey = getRelativeDateKey(-1);
+
+    // Seed a completed Pull session from yesterday
+    await page.addInitScript(
+      ({ yKey }) => {
+        const pullSession = {
+          startedAt: "2026-12-13T09:00:00.000Z",
+          completedAt: "2026-12-13T09:50:00.000Z",
+          exercises: {
+            "lat-pulldown": { weightKg: 45, sets: [true, true, true], note: "", videoMode: "primary" },
+            "seated-cable-row": { weightKg: 40, sets: [true, true, true], note: "", videoMode: "primary" },
+            "face-pull": { weightKg: 20, sets: [true, true, true], note: "", videoMode: "primary" },
+            "rear-delt-fly": { weightKg: 15, sets: [true, true, true], note: "", videoMode: "primary" },
+            "db-bicep-curl": { weightKg: 10, sets: [true, true, true], note: "Felt strong", videoMode: "primary" },
+          },
+        };
+        window.localStorage.setItem(
+          `gym-stuff:session:v1:pull:${yKey}`,
+          JSON.stringify(pullSession),
+        );
+      },
+      { yKey: yesterdayKey },
+    );
+
+    await page.goto(`${baseUrl}/index.html#push`, { waitUntil: "networkidle" });
+
+    // Start Push workout by completing 1 set -> should create an In Progress calendar entry
+    await page.locator(".exercise-card").first().locator(".set-btn").first().click();
+
+    const storedAfterStart = await page.evaluate((tKey) => {
+      return JSON.parse(window.localStorage.getItem(`gym-stuff:session:v1:push:${tKey}`) || "null");
+    }, todayKey);
+    assert.ok(storedAfterStart?.startedAt, "Expected startedAt timestamp on first completed set");
+    assert.equal(storedAfterStart?.completedAt, null, "Expected completedAt null before all core sets done");
+
+    // Clicking #session-date-btn opens the dialog directly on the Calendar tab
+    await page.locator("#session-date-btn").click();
+    await page.locator("#history-dialog").waitFor({ state: "visible" });
+    assert.equal(
+      await page.locator("#dialog-tab-calendar").getAttribute("aria-selected"),
+      "true",
+    );
+    await page.locator("#dialog-panel-calendar").waitFor({ state: "visible" });
+
+    // Today's cell shows Push as started (in-progress)
+    const todayCell = page.locator(`.calendar-day[data-date="${todayKey}"]`);
+    assert.match((await todayCell.textContent()) || "", /Push/);
+    assert.equal(await todayCell.locator(".cal-badge-push.is-started").count(), 1);
+    const detailText = await page.locator("#calendar-day-detail").textContent();
+    assert.match(detailText || "", /Push Session/);
+    assert.match(detailText || "", /In Progress/);
+
+    // Verify zero horizontal overflow on 320px viewport with Calendar open
+    const overflow = await page.evaluate(() => {
+      const dlg = document.getElementById("history-dialog");
+      return {
+        docOverflow: document.documentElement.scrollWidth > window.innerWidth,
+        dialogOverflow: dlg ? dlg.scrollWidth > dlg.clientWidth + 1 : false,
+      };
+    });
+    assert.equal(overflow.docOverflow, false, "Expected no page overflow on 320px with calendar open");
+    assert.equal(overflow.dialogOverflow, false, "Expected no dialog overflow on 320px with calendar open");
+
+    // Month navigation (prev -> shows Today button -> click Today returns)
+    await page.locator("#calendar-prev-btn").click();
+    await page.locator("#calendar-today-btn").waitFor({ state: "visible" });
+    await page.locator("#calendar-today-btn").click();
+    await page.locator("#calendar-today-btn").waitFor({ state: "hidden" });
+
+    // Close dialog, complete ALL remaining core Push sets -> upgrades to Completed
+    await page.keyboard.press("Escape");
+    await page.locator("#history-dialog").waitFor({ state: "hidden" });
+
+    const remainingCoreBtns = page.locator('.exercise-card:not(.is-optional) .set-btn[aria-pressed="false"]');
+    const remainingCount = await remainingCoreBtns.count();
+    for (let i = 0; i < remainingCount; i += 1) {
+      await remainingCoreBtns.first().click();
+    }
+
+    const storedAfterComplete = await page.evaluate((tKey) => {
+      return JSON.parse(window.localStorage.getItem(`gym-stuff:session:v1:push:${tKey}`) || "null");
+    }, todayKey);
+    assert.ok(storedAfterComplete?.completedAt, "Expected completedAt timestamp once all core sets done");
+
+    // Re-open Calendar -> Today's badge is now completed
+    await page.locator("#session-date-btn").click();
+    await page.locator("#dialog-panel-calendar").waitFor({ state: "visible" });
+    assert.equal(await todayCell.locator(".cal-badge-push.is-completed").count(), 1);
+    assert.match((await page.locator("#calendar-day-detail").textContent()) || "", /Completed/);
+  });
+}
+
 async function main() {
   const { chromium } = await import(pathToFileURL(PLAYWRIGHT_PATH).href);
   const { server, baseUrl } = await startStaticServer();
@@ -1120,6 +1215,7 @@ async function main() {
     ["5. Filtering, collapse, swap & video facade", testGroup5FilteringCollapseSwapVideo],
     ["6. Check-in export, History dialog, & Reset + Undo", testGroup6CheckinHistoryAndResetUndo],
     ["7. Layout & Accessibility invariants", testGroup7LayoutAndAccessibility],
+    ["8. Workout calendar logging & lifecycle", testGroup8WorkoutCalendar],
   ];
 
   let passed = 0;
