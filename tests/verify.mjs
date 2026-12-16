@@ -645,6 +645,57 @@ async function testGroup4RestTimerAndControls(browser, baseUrl) {
     assert.equal(await other.evaluate(() => localStorage.getItem("gym-stuff:timer:v1")), null);
   });
 
+  // Last 5 seconds countdown tick fires once per second (5..1) when sound is on, 0 when muted
+  await withPage(browser, {}, async (page) => {
+    await page.addInitScript(() => {
+      window.__oscFreqs = [];
+      class MockAudioContext {
+        constructor() {
+          this.state = "running";
+          this.currentTime = 0;
+          this.destination = {};
+        }
+        resume() { return Promise.resolve(); }
+        createOscillator() {
+          return {
+            type: "sine",
+            frequency: { setValueAtTime: (f) => window.__oscFreqs.push(f) },
+            connect() {},
+            start() {},
+            stop() {},
+          };
+        }
+        createGain() {
+          return {
+            gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} },
+            connect() {},
+          };
+        }
+      }
+      window.AudioContext = MockAudioContext;
+      window.webkitAudioContext = MockAudioContext;
+    });
+    await page.clock.install();
+    await page.goto(`${baseUrl}/index.html#push`, { waitUntil: "networkidle" });
+    await page.locator(".exercise-card").first().locator(".set-btn").first().click();
+    // Advance to 6s remaining (114s elapsed of 120s) -> 0 ticks so far
+    await page.clock.runFor(114000);
+    assert.deepEqual(await page.evaluate(() => window.__oscFreqs), []);
+    // Advance 5 more seconds (5, 4, 3, 2, 1) -> 5 ticks at 660 Hz
+    await page.clock.runFor(5000);
+    assert.deepEqual(await page.evaluate(() => window.__oscFreqs), [660, 660, 660, 660, 660]);
+    // Final second -> Rest Done two-tone chime (880, 1174.66)
+    await page.clock.runFor(1000);
+    assert.deepEqual(await page.evaluate(() => window.__oscFreqs), [660, 660, 660, 660, 660, 880, 1174.66]);
+
+    // Mute and restart (+30s) -> 0 tones across final 5s and completion
+    await page.evaluate(() => { window.__oscFreqs = []; });
+    await page.locator("#rest-sound-toggle").click();
+    await page.locator("#rest-plus").click();
+    await page.clock.runFor(31000);
+    assert.deepEqual(await page.evaluate(() => window.__oscFreqs), []);
+  });
+
   await withPage(browser, {}, async (page) => {
     await page.clock.setFixedTime(new Date(2026, 0, 31, 23, 59));
     await page.goto(`${baseUrl}/index.html#push`);

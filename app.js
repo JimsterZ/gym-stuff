@@ -77,6 +77,7 @@ let prefs = loadPrefs();
 let { session, prior } = loadSession();
 let timer = { status: "idle" };
 let timerIntervalId = null;
+let lastCountdownBeepSec = null;
 let storageWarningShown = false;
 let pendingRolloverKey = null;
 const expandedVideos = new Set();
@@ -713,6 +714,30 @@ function playRestDoneChime() {
   }
 }
 
+function playRestCountdownTick() {
+  if (!prefs.soundEnabled) return;
+  try {
+    const ctx = getAudioContext();
+    if (!ctx) return;
+    if (ctx.state === "suspended") {
+      ctx.resume().catch(() => {});
+    }
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = "sine";
+    osc.frequency.setValueAtTime(660, now);
+    gain.gain.setValueAtTime(0.001, now);
+    gain.gain.exponentialRampToValueAtTime(0.09, now + 0.01);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.09);
+  } catch {
+  }
+}
+
 function renderSoundToggle() {
   const on = Boolean(prefs.soundEnabled);
   elements.restSoundToggle.setAttribute("aria-pressed", String(on));
@@ -875,9 +900,19 @@ function syncTimer() {
       dismissRestTimer();
       return;
     }
-    if (getRemainingSeconds(timer) <= 0) {
+    const remaining = getRemainingSeconds(timer);
+    if (remaining <= 0) {
+      lastCountdownBeepSec = null;
       completeRestTimer(timer.endsAtMs);
       return;
+    }
+    if (remaining <= 5) {
+      if (remaining !== lastCountdownBeepSec) {
+        lastCountdownBeepSec = remaining;
+        playRestCountdownTick();
+      }
+    } else {
+      lastCountdownBeepSec = null;
     }
   } else if (
     timer.status === "done" &&
@@ -893,6 +928,7 @@ function syncTimer() {
 
 function startRestTimer(exercise) {
   unlockAudio();
+  lastCountdownBeepSec = null;
   const contextLabel = getNextSetContextText(exercise);
   timer = {
     status: "running",
@@ -918,6 +954,9 @@ function adjustRestTimer(deltaSec) {
       return;
     }
     const remaining = Math.ceil((nextEndsAtMs - Date.now()) / 1000);
+    if (remaining > 5) {
+      lastCountdownBeepSec = null;
+    }
     timer = {
       ...timer,
       durationSec: Math.max(remaining, timer.durationSec + deltaSec, 1),
@@ -931,6 +970,7 @@ function adjustRestTimer(deltaSec) {
 
   if (timer.status === "done" && deltaSec > 0) {
     unlockAudio();
+    lastCountdownBeepSec = null;
     timer = {
       status: "running",
       id: createTimerId(),
@@ -949,6 +989,7 @@ function adjustRestTimer(deltaSec) {
 
 function dismissRestTimer() {
   stopTimerInterval();
+  lastCountdownBeepSec = null;
   timer = { status: "idle" };
   persistTimer();
   renderTimerBanner();
@@ -957,6 +998,7 @@ function dismissRestTimer() {
 
 /** Adopt a timer state from storage (hydration or another tab) without re-persisting. */
 function applyExternalTimer(nextTimer) {
+  lastCountdownBeepSec = null;
   timer = nextTimer;
   startTimerInterval();
   renderTimerBanner();
