@@ -3,6 +3,10 @@ import { PROGRAMS } from "./data/workouts.js";
 const STORAGE_PREFIX = "gym-stuff:session:v1";
 const ACTIVE_PROGRAM_KEY = "gym-stuff:active-program:v1";
 const PREFS_KEY = "gym-stuff:prefs:v1";
+const TIMER_KEY = "gym-stuff:timer:v1";
+const TIMER_STALE_MS = 60 * 60 * 1000;
+const ROLLOVER_TOAST_TIMEOUT_MS = 12000;
+const STORAGE_WARNING_TIMEOUT_MS = 8000;
 const RESET_CONFIRM_TIMEOUT_MS = 4000;
 const COPY_FEEDBACK_TIMEOUT_MS = 2000;
 const UNDO_TOAST_TIMEOUT_MS = 6000;
@@ -63,20 +67,24 @@ const elements = {
   calendarGrid: document.getElementById("calendar-grid"),
   calendarDayDetail: document.getElementById("calendar-day-detail"),
   historyList: document.getElementById("history-list"),
+  exportJsonBtn: document.getElementById("export-json-btn"),
+  importJsonBtn: document.getElementById("import-json-btn"),
+  importJsonFile: document.getElementById("import-json-file"),
 };
 
 let currentDateKey = getLocalDateKey();
 let prefs = loadPrefs();
-let session = loadSession(activeProgram, currentDateKey);
+let { session, prior } = loadSession();
 let timer = { status: "idle" };
 let timerIntervalId = null;
+let storageWarningShown = false;
+let pendingRolloverKey = null;
 const expandedVideos = new Set();
 let exerciseFilter = "all";
 const hiddenCompletedInFilter = new Set();
 let resetArmed = false;
 let resetTimeoutId = null;
 let copyTimeoutId = null;
-let toastTimeoutId = null;
 let audioCtx = null;
 let lastFocusedBeforeDialog = null;
 let calendarYear = Number(currentDateKey.slice(0, 4));
@@ -88,10 +96,6 @@ function prefersReducedMotion() {
     window.matchMedia &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
-}
-
-function escapeRegExp(value) {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
 function isPlainObject(value) {
@@ -162,51 +166,92 @@ function getStorageKey(programId, dateKey) {
   return `${STORAGE_PREFIX}:${programId}:${dateKey}`;
 }
 
-function loadPrefs() {
-  const fallback = { soundEnabled: true, collapsed: Object.create(null) };
-  try {
-    const raw = window.localStorage.getItem(PREFS_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw);
-    if (!isPlainObject(parsed)) return fallback;
+function parseSessionKey(key) {
+  if (!key.startsWith(`${STORAGE_PREFIX}:`)) return null;
+  const [id, dateKey] = key.slice(STORAGE_PREFIX.length + 1).split(":");
+  const program = findProgramById(id);
+  if (!program || !isValidDateKey(dateKey) || key !== getStorageKey(program.id, dateKey)) {
+    return null;
+  }
+  return { program, dateKey };
+}
 
-    const soundEnabled =
-      typeof parsed.soundEnabled === "boolean" ? parsed.soundEnabled : true;
-    const collapsed = Object.create(null);
-    if (isPlainObject(parsed.collapsed)) {
-      const keys = Object.keys(parsed.collapsed)
-        .filter((key) => !FORBIDDEN_KEYS.has(key))
-        .slice(-10);
-      for (const key of keys) {
-        const list = parsed.collapsed[key];
-        if (Array.isArray(list)) {
-          collapsed[key] = list.filter((id) => typeof id === "string").slice(0, 30);
-        }
-      }
-    }
-    return { soundEnabled, collapsed };
+function warnStorageFailure() {
+  if (storageWarningShown) return;
+  storageWarningShown = true;
+  showToast(
+    "Couldn't save to browser storage (full or disabled). Changes may not persist after reload.",
+    { durationMs: STORAGE_WARNING_TIMEOUT_MS, id: "storage-warning" },
+  );
+}
+
+function safeSetItem(key, value) {
+  try {
+    window.localStorage.setItem(key, value);
+    return true;
   } catch {
-    return fallback;
+    warnStorageFailure();
+    return false;
   }
 }
 
-function savePrefs() {
+function safeRemoveItem(key) {
   try {
-    const safeCollapsed = Object.create(null);
-    const keys = Object.keys(prefs.collapsed)
+    window.localStorage.removeItem(key);
+  } catch {
+    warnStorageFailure();
+  }
+}
+
+function loadPrefs() {
+  try {
+    return sanitizePrefs(JSON.parse(window.localStorage.getItem(PREFS_KEY)));
+  } catch {
+    return sanitizePrefs(null);
+  }
+}
+
+function sanitizePrefs(parsed) {
+  if (!isPlainObject(parsed)) return { soundEnabled: true, collapsed: Object.create(null) };
+  const soundEnabled =
+    typeof parsed.soundEnabled === "boolean" ? parsed.soundEnabled : true;
+  const collapsed = Object.create(null);
+  if (isPlainObject(parsed.collapsed)) {
+    const keys = Object.keys(parsed.collapsed)
       .filter((key) => !FORBIDDEN_KEYS.has(key))
       .slice(-10);
     for (const key of keys) {
-      safeCollapsed[key] = prefs.collapsed[key];
+      const list = parsed.collapsed[key];
+      if (Array.isArray(list)) {
+        collapsed[key] = list.filter((id) => typeof id === "string").slice(0, 30);
+      }
     }
-    prefs.collapsed = safeCollapsed;
-    window.localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
-  } catch {
   }
+  return { soundEnabled, collapsed };
+}
+
+function savePrefs() {
+  prefs = sanitizePrefs(prefs);
+  safeSetItem(PREFS_KEY, JSON.stringify(prefs));
 }
 
 function getCollapsedKey(programId = activeProgram.id, dateKey = currentDateKey) {
   return `${programId}:${dateKey}`;
+}
+
+function getCollapsedIds(programId = activeProgram.id, dateKey = currentDateKey) {
+  const list = prefs.collapsed[getCollapsedKey(programId, dateKey)];
+  return Array.isArray(list) ? list.slice() : [];
+}
+
+function setCollapsedIds(ids, programId = activeProgram.id, dateKey = currentDateKey) {
+  const key = getCollapsedKey(programId, dateKey);
+  if (Array.isArray(ids) && ids.length > 0) {
+    prefs.collapsed[key] = ids.slice(0, 30);
+  } else {
+    delete prefs.collapsed[key];
+  }
+  savePrefs();
 }
 
 function isExerciseCollapsed(exerciseId) {
@@ -215,25 +260,10 @@ function isExerciseCollapsed(exerciseId) {
 }
 
 function setExerciseCollapsed(exerciseId, collapsed) {
-  const key = getCollapsedKey();
-  const existing = Array.isArray(prefs.collapsed[key]) ? prefs.collapsed[key] : [];
-  const next = new Set(existing);
-  if (collapsed) {
-    next.add(exerciseId);
-  } else {
-    next.delete(exerciseId);
-  }
-  if (next.size === 0) {
-    delete prefs.collapsed[key];
-  } else {
-    prefs.collapsed[key] = Array.from(next);
-  }
-  savePrefs();
-}
-
-function clearCollapsedForCurrentSession() {
-  delete prefs.collapsed[getCollapsedKey()];
-  savePrefs();
+  const next = new Set(getCollapsedIds());
+  if (collapsed) next.add(exerciseId);
+  else next.delete(exerciseId);
+  setCollapsedIds([...next]);
 }
 
 function roundWeight(value) {
@@ -248,6 +278,7 @@ function createDefaultExerciseState(exercise) {
   return {
     weightKg: exercise.defaultWeightKg,
     sets: Array.from({ length: exercise.targetSets }, () => false),
+    reps: Array.from({ length: exercise.targetSets }, () => null),
     note: "",
     videoMode: "primary",
   };
@@ -269,6 +300,10 @@ function sanitizeIsoTimestamp(value) {
   if (typeof value !== "string" || !value.trim()) return null;
   const parsed = Date.parse(value);
   return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+}
+
+function sanitizeRep(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 100 ? value : null;
 }
 
 function sanitizeSession(raw, targetProgram) {
@@ -310,6 +345,9 @@ function sanitizeSession(raw, targetProgram) {
         ? roundWeight(candidate.weightKg)
         : exercise.defaultWeightKg,
       sets,
+      reps: sets.map((done, idx) =>
+        done && Array.isArray(candidate.reps) ? sanitizeRep(candidate.reps[idx]) : null,
+      ),
       note,
       videoMode,
     };
@@ -323,72 +361,57 @@ function readStoredSessionOnly(targetProgram, dateKey) {
     const raw = window.localStorage.getItem(getStorageKey(targetProgram.id, dateKey));
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    return sanitizeSession(parsed, targetProgram);
+    return isPlainObject(parsed) ? sanitizeSession(parsed, targetProgram) : null;
   } catch {
     return null;
   }
 }
 
+/**
+ * Most recent stored session for `targetProgram` strictly before `beforeDateKey`
+ * that has at least one logged set (core or optional). Empty or reset-only days
+ * are skipped so they never wipe out earlier calibrated weights.
+ * @returns {{ dateKey: string, session: object } | null}
+ */
 function findPriorSessionCalibration(targetProgram, beforeDateKey) {
-  const keyPattern = new RegExp(
-    `^${escapeRegExp(STORAGE_PREFIX)}:${escapeRegExp(targetProgram.id)}:(\\d{4}-\\d{2}-\\d{2})$`,
-  );
   const candidates = [];
-
   try {
     for (let i = 0; i < window.localStorage.length; i += 1) {
-      const storageKey = window.localStorage.key(i);
-      if (!storageKey) continue;
-      const match = keyPattern.exec(storageKey);
-      if (!match) continue;
-      const matchedDate = match[1];
-      if (!isValidDateKey(matchedDate) || matchedDate >= beforeDateKey) {
-        continue;
+      const key = window.localStorage.key(i);
+      if (!key) continue;
+      const target = parseSessionKey(key);
+      if (target?.program === targetProgram && target.dateKey < beforeDateKey) {
+        candidates.push(target.dateKey);
       }
-      candidates.push({ dateKey: matchedDate, storageKey });
     }
   } catch {
     return null;
   }
 
-  candidates.sort((a, b) => b.dateKey.localeCompare(a.dateKey));
-
-  for (const item of candidates) {
-    try {
-      const raw = window.localStorage.getItem(item.storageKey);
-      if (!raw) continue;
-      const parsed = JSON.parse(raw);
-      if (!isPlainObject(parsed)) continue;
-      return sanitizeSession(parsed, targetProgram);
-    } catch {
-      continue;
-    }
+  candidates.sort().reverse();
+  for (const dateKey of candidates) {
+    const session = readStoredSessionOnly(targetProgram, dateKey);
+    if (!session) continue;
+    const { done, optDone } = countSets(targetProgram, session);
+    if (done + optDone > 0) return { dateKey, session };
   }
-
   return null;
 }
 
-function loadSession(targetProgram, dateKey) {
-  try {
-    const raw = window.localStorage.getItem(getStorageKey(targetProgram.id, dateKey));
-    if (raw !== null) {
-      return sanitizeSession(JSON.parse(raw), targetProgram);
+function loadSession() {
+  const prior = findPriorSessionCalibration(activeProgram, currentDateKey);
+  const stored = readStoredSessionOnly(activeProgram, currentDateKey);
+  if (stored) return { session: stored, prior };
+
+  const session = createDefaultSession(activeProgram);
+  if (prior) {
+    for (const exercise of activeProgram.exercises) {
+      const previous = prior.session.exercises[exercise.id];
+      session.exercises[exercise.id].weightKg = previous.weightKg;
+      session.exercises[exercise.id].videoMode = previous.videoMode;
     }
-  } catch {
-    return createDefaultSession(targetProgram);
   }
-
-  const prior = findPriorSessionCalibration(targetProgram, dateKey);
-  const seeded = createDefaultSession(targetProgram);
-  if (!prior) return seeded;
-
-  for (const exercise of targetProgram.exercises) {
-    const priorEx = prior.exercises[exercise.id];
-    if (!priorEx) continue;
-    seeded.exercises[exercise.id].weightKg = priorEx.weightKg;
-    seeded.exercises[exercise.id].videoMode = priorEx.videoMode;
-  }
-  return seeded;
+  return { session, prior };
 }
 
 function syncSessionLifecycleTimestamps(targetProgram = activeProgram, targetSession = session) {
@@ -416,13 +439,7 @@ function syncSessionLifecycleTimestamps(targetProgram = activeProgram, targetSes
 
 function saveSession() {
   syncSessionLifecycleTimestamps(activeProgram, session);
-  try {
-    window.localStorage.setItem(
-      getStorageKey(activeProgram.id, currentDateKey),
-      JSON.stringify(session),
-    );
-  } catch {
-  }
+  safeSetItem(getStorageKey(activeProgram.id, currentDateKey), JSON.stringify(session));
 }
 
 function cloneSessionData(data) {
@@ -716,27 +733,159 @@ function getNextSetContextText(exercise) {
   return `Done · ${exercise.name}`;
 }
 
-function syncTimer() {
-  if (timer.status === "running") {
-    const remaining = getRemainingSeconds(timer);
-    if (remaining <= 0) {
-      timer = {
-        status: "done",
-        exerciseId: timer.exerciseId,
-        exerciseName: timer.exerciseName,
-        durationSec: timer.durationSec,
-        contextLabel: timer.contextLabel,
-      };
-      stopTimerInterval();
-      playRestDoneChime();
-      announceSr(`Rest done. Ready for ${timer.exerciseName}.`);
-      try {
-        if (typeof navigator.vibrate === "function") {
-          navigator.vibrate([150, 80, 150]);
-        }
-      } catch {
-      }
+function createTimerId() {
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function sanitizeStoredTimer(raw, nowMs = Date.now()) {
+  if (!isPlainObject(raw)) return { status: "idle" };
+  if (raw.status !== "running" && raw.status !== "done") return { status: "idle" };
+  if (typeof raw.exerciseId !== "string" || typeof raw.exerciseName !== "string") {
+    return { status: "idle" };
+  }
+  const durationSec = Number(raw.durationSec);
+  if (!Number.isFinite(durationSec) || durationSec <= 0 || durationSec > 3600) {
+    return { status: "idle" };
+  }
+
+  const base = {
+    id: typeof raw.id === "string" ? raw.id.slice(0, 40) : createTimerId(),
+    exerciseId: raw.exerciseId.slice(0, 80),
+    exerciseName: raw.exerciseName.slice(0, 120),
+    durationSec,
+    contextLabel:
+      typeof raw.contextLabel === "string" ? raw.contextLabel.slice(0, 200) : "",
+  };
+
+  if (raw.status === "running") {
+    const endsAtMs = Number(raw.endsAtMs);
+    if (!Number.isFinite(endsAtMs)) return { status: "idle" };
+    if (endsAtMs > nowMs) {
+      return { ...base, status: "running", endsAtMs };
     }
+    if (nowMs - endsAtMs > TIMER_STALE_MS) return { status: "idle" };
+    return { ...base, status: "done", completedAtMs: endsAtMs };
+  }
+
+  const completedAtMs = Number(raw.completedAtMs);
+  const safeCompletedAt = Number.isFinite(completedAtMs) ? Math.min(completedAtMs, nowMs) : nowMs;
+  if (nowMs - safeCompletedAt > TIMER_STALE_MS) return { status: "idle" };
+  return { ...base, status: "done", completedAtMs: safeCompletedAt };
+}
+
+function parseStoredTimer(rawText) {
+  if (!rawText) return { status: "idle" };
+  try {
+    return sanitizeStoredTimer(JSON.parse(rawText));
+  } catch {
+    return { status: "idle" };
+  }
+}
+
+function readStoredTimer() {
+  try {
+    return parseStoredTimer(window.localStorage.getItem(TIMER_KEY));
+  } catch {
+    return { status: "idle" };
+  }
+}
+
+function persistTimer() {
+  if (timer.status === "idle") {
+    safeRemoveItem(TIMER_KEY);
+    return;
+  }
+  safeSetItem(TIMER_KEY, JSON.stringify(timer));
+}
+
+function startTimerInterval() {
+  stopTimerInterval();
+  if (timer.status === "running") {
+    timerIntervalId = window.setInterval(syncTimer, 250);
+  } else if (timer.status === "done") {
+    // Tick once a second so the overdue "+m:ss" readout stays current.
+    timerIntervalId = window.setInterval(syncTimer, 1000);
+  }
+}
+
+function getOverdueSeconds(timerState, nowMs = Date.now()) {
+  if (timerState.status !== "done" || !Number.isFinite(timerState.completedAtMs)) return 0;
+  return Math.max(0, Math.floor((nowMs - timerState.completedAtMs) / 1000));
+}
+
+function formatOverdue(totalSeconds) {
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `+${mins}:${String(secs).padStart(2, "0")}`;
+}
+
+function wasTimerCompletedElsewhere(timerId) {
+  // Hydration converts overdue running timers to done. Only a persisted
+  // completion means another tab already announced this timer.
+  try {
+    const stored = JSON.parse(window.localStorage.getItem(TIMER_KEY));
+    return stored?.status === "done" && stored.id === timerId;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Single completion path for the rest timer (natural expiry, -15s expiry,
+ * background/visibility catch-up). Vibration and the SR announcement fire even
+ * when sound is muted; the chime respects the sound preference.
+ */
+function completeRestTimer(completedAtMs) {
+  if (timer.status !== "running") return;
+  const timerId = timer.id || createTimerId();
+  // Another tab sharing this timer may already have alerted for it.
+  const shouldAlert = !wasTimerCompletedElsewhere(timerId);
+
+  timer = {
+    status: "done",
+    id: timerId,
+    exerciseId: timer.exerciseId,
+    exerciseName: timer.exerciseName,
+    durationSec: timer.durationSec,
+    contextLabel: timer.contextLabel,
+    completedAtMs: Math.min(completedAtMs, Date.now()),
+  };
+  persistTimer();
+  startTimerInterval();
+
+  if (shouldAlert) {
+    playRestDoneChime();
+    announceSr(`Rest done. Ready for ${timer.exerciseName}.`);
+    try {
+      if (typeof navigator.vibrate === "function") {
+        navigator.vibrate([150, 80, 150]);
+      }
+    } catch {
+    }
+  }
+
+  renderTimerBanner();
+  updateDocumentTitle();
+}
+
+function syncTimer() {
+  const now = Date.now();
+  if (timer.status === "running") {
+    if (now - timer.endsAtMs > TIMER_STALE_MS) {
+      dismissRestTimer();
+      return;
+    }
+    if (getRemainingSeconds(timer) <= 0) {
+      completeRestTimer(timer.endsAtMs);
+      return;
+    }
+  } else if (
+    timer.status === "done" &&
+    Number.isFinite(timer.completedAtMs) &&
+    now - timer.completedAtMs > TIMER_STALE_MS
+  ) {
+    dismissRestTimer();
+    return;
   }
   renderTimerBanner();
   updateDocumentTitle();
@@ -744,17 +893,18 @@ function syncTimer() {
 
 function startRestTimer(exercise) {
   unlockAudio();
-  stopTimerInterval();
   const contextLabel = getNextSetContextText(exercise);
   timer = {
     status: "running",
+    id: createTimerId(),
     exerciseId: exercise.id,
     exerciseName: exercise.name,
     durationSec: exercise.restSeconds,
     endsAtMs: Date.now() + exercise.restSeconds * 1000,
     contextLabel,
   };
-  timerIntervalId = window.setInterval(syncTimer, 250);
+  persistTimer();
+  startTimerInterval();
   announceSr(`Rest timer started: ${exercise.restSeconds} seconds for ${exercise.name}.`);
   renderTimerBanner();
   updateDocumentTitle();
@@ -764,24 +914,16 @@ function adjustRestTimer(deltaSec) {
   if (timer.status === "running") {
     const nextEndsAtMs = timer.endsAtMs + deltaSec * 1000;
     if (nextEndsAtMs <= Date.now()) {
-      timer = {
-        status: "done",
-        exerciseId: timer.exerciseId,
-        exerciseName: timer.exerciseName,
-        durationSec: timer.durationSec,
-        contextLabel: timer.contextLabel,
-      };
-      stopTimerInterval();
-      playRestDoneChime();
-      announceSr(`Rest done. Ready for ${timer.exerciseName}.`);
-    } else {
-      const remaining = Math.ceil((nextEndsAtMs - Date.now()) / 1000);
-      timer = {
-        ...timer,
-        durationSec: Math.max(remaining, timer.durationSec + deltaSec, 1),
-        endsAtMs: nextEndsAtMs,
-      };
+      completeRestTimer(Date.now());
+      return;
     }
+    const remaining = Math.ceil((nextEndsAtMs - Date.now()) / 1000);
+    timer = {
+      ...timer,
+      durationSec: Math.max(remaining, timer.durationSec + deltaSec, 1),
+      endsAtMs: nextEndsAtMs,
+    };
+    persistTimer();
     renderTimerBanner();
     updateDocumentTitle();
     return;
@@ -789,16 +931,17 @@ function adjustRestTimer(deltaSec) {
 
   if (timer.status === "done" && deltaSec > 0) {
     unlockAudio();
-    stopTimerInterval();
     timer = {
       status: "running",
+      id: createTimerId(),
       exerciseId: timer.exerciseId,
       exerciseName: timer.exerciseName,
       durationSec: deltaSec,
       endsAtMs: Date.now() + deltaSec * 1000,
       contextLabel: timer.contextLabel || `Rest · ${timer.exerciseName}`,
     };
-    timerIntervalId = window.setInterval(syncTimer, 250);
+    persistTimer();
+    startTimerInterval();
     renderTimerBanner();
     updateDocumentTitle();
   }
@@ -807,8 +950,31 @@ function adjustRestTimer(deltaSec) {
 function dismissRestTimer() {
   stopTimerInterval();
   timer = { status: "idle" };
+  persistTimer();
   renderTimerBanner();
   updateDocumentTitle();
+}
+
+/** Adopt a timer state from storage (hydration or another tab) without re-persisting. */
+function applyExternalTimer(nextTimer) {
+  timer = nextTimer;
+  startTimerInterval();
+  renderTimerBanner();
+  updateDocumentTitle();
+}
+
+function hydrateTimer() {
+  timer = readStoredTimer();
+  // Re-persist so expired (running -> done) or stale (-> removed) records are normalised.
+  persistTimer();
+  startTimerInterval();
+}
+
+function refreshTimerContextForExercise(exercise) {
+  if (timer.status === "idle" || timer.exerciseId !== exercise.id) return;
+  timer = { ...timer, contextLabel: getNextSetContextText(exercise) };
+  persistTimer();
+  renderTimerBanner();
 }
 
 function renderTimerBanner() {
@@ -825,8 +991,10 @@ function renderTimerBanner() {
   elements.restBanner.hidden = false;
 
   if (timer.status === "done") {
+    const overdue = getOverdueSeconds(timer);
     elements.restBanner.classList.add("is-done");
-    elements.restTime.textContent = "Rest Done";
+    elements.restTime.textContent =
+      overdue > 0 ? `Rest Done (${formatOverdue(overdue)})` : "Rest Done";
     elements.restLabel.textContent = `Rest Done · Ready for ${timer.exerciseName}`;
     elements.restMinus.disabled = true;
     elements.restProgressFill.style.width = "100%";
@@ -937,7 +1105,11 @@ function renderVideoSection(exercise, container) {
     "accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture";
   iframe.allowFullscreen = true;
 
-  embedFrame.appendChild(iframe);
+  const hint = document.createElement("span");
+  hint.className = "video-loading-hint";
+  hint.textContent = "Loading video… Slow connection? Try Open in YouTube below.";
+  iframe.addEventListener("load", () => hint.remove(), { once: true });
+  embedFrame.append(hint, iframe);
 
   const linksRow = document.createElement("div");
   linksRow.className = "video-links-row";
@@ -1016,9 +1188,39 @@ function updateAllCardsLiveState() {
 
 function refreshAfterSetOrWeightChange() {
   updateAllCardsLiveState();
+  syncCoreCompleteNote();
   renderProgress();
   renderQuickJumpStrip();
   renderProgramSwitcher();
+}
+
+/**
+ * In the "Remaining" filter, once every core set is logged but an optional
+ * finisher is still open, show a subtle note above the first remaining
+ * optional card.
+ */
+function syncCoreCompleteNote() {
+  const existing = elements.exerciseList.querySelector(".core-complete-note");
+  if (existing) existing.remove();
+  if (exerciseFilter !== "remaining") return;
+
+  const { done, total } = countSets();
+  if (total === 0 || done !== total) return;
+
+  const firstOptional = activeProgram.exercises.find(
+    (exercise) =>
+      exercise.optional &&
+      !isExerciseComplete(exercise) &&
+      !hiddenCompletedInFilter.has(exercise.id),
+  );
+  if (!firstOptional) return;
+  const card = document.getElementById(`exercise-${firstOptional.id}`);
+  if (!card || card.parentElement !== elements.exerciseList) return;
+
+  const note = document.createElement("p");
+  note.className = "core-complete-note";
+  note.textContent = "Core complete — optional finisher below";
+  elements.exerciseList.insertBefore(note, card);
 }
 
 function renderExerciseCard(exercise, index, nextUpId) {
@@ -1031,6 +1233,7 @@ function renderExerciseCard(exercise, index, nextUpId) {
   const card = document.createElement("article");
   card.id = `exercise-${exercise.id}`;
   card.className = "exercise-card";
+  if (exercise.optional) card.classList.add("is-optional");
   if (allDone) card.classList.add("is-complete");
   if (isNext) card.classList.add("is-next");
   if (collapsed) card.classList.add("is-collapsed");
@@ -1247,6 +1450,23 @@ function renderExerciseCard(exercise, index, nextUpId) {
   const weightSubRow = document.createElement("div");
   weightSubRow.className = "weight-sub-row";
 
+  if (prior) {
+    const previous = prior.session.exercises[exercise.id];
+    const done = previous.sets.filter(Boolean).length;
+    const chip = document.createElement("span");
+    chip.className = "last-session-chip";
+    chip.textContent = `Last: ${formatWeight(previous.weightKg)} kg (${done}/${exercise.targetSets})`;
+    chip.title = prior.dateKey;
+    weightSubRow.appendChild(chip);
+    if (previous.note.trim()) {
+      const note = document.createElement("span");
+      note.className = "last-session-note";
+      note.textContent = previous.note.trim();
+      note.title = note.textContent;
+      weightSubRow.appendChild(note);
+    }
+  }
+
   const unitHint = getExerciseUnitHint(exercise);
   if (unitHint) {
     const hintBadge = document.createElement("span");
@@ -1353,9 +1573,32 @@ function renderExerciseCard(exercise, index, nextUpId) {
     );
     setBtn.textContent = isDone ? `✓ Set ${setIdx + 1}` : `Set ${setIdx + 1}`;
 
+    const reps = document.createElement("input");
+    reps.type = "number";
+    reps.inputMode = "numeric";
+    reps.className = "rep-input";
+    reps.min = "0";
+    reps.max = "100";
+    reps.placeholder = "Reps";
+    reps.setAttribute("aria-label", `${exercise.name}, Set ${setIdx + 1} reps (optional)`);
+    reps.hidden = !isDone;
+    reps.value = exState.reps[setIdx] ?? "";
+    reps.addEventListener("input", () => {
+      exState.reps[setIdx] = sanitizeRep(reps.valueAsNumber);
+      saveSession();
+    });
+    reps.addEventListener("blur", () => {
+      reps.value = exState.reps[setIdx] ?? "";
+    });
+
     setBtn.addEventListener("click", () => {
       const nextDone = !exState.sets[setIdx];
       exState.sets[setIdx] = nextDone;
+      reps.hidden = !nextDone;
+      if (!nextDone) {
+        exState.reps[setIdx] = null;
+        reps.value = "";
+      }
       setBtn.setAttribute("aria-pressed", String(nextDone));
       setBtn.textContent = nextDone ? `✓ Set ${setIdx + 1}` : `Set ${setIdx + 1}`;
       if (nextDone) {
@@ -1369,10 +1612,15 @@ function renderExerciseCard(exercise, index, nextUpId) {
       refreshAfterSetOrWeightChange();
       if (nextDone) {
         startRestTimer(exercise);
+      } else {
+        refreshTimerContextForExercise(exercise);
       }
     });
 
-    setsRow.appendChild(setBtn);
+    const setControl = document.createElement("div");
+    setControl.className = "set-control";
+    setControl.append(setBtn, reps);
+    setsRow.appendChild(setControl);
   });
 
   controlsRow.appendChild(setsRow);
@@ -1486,6 +1734,7 @@ function renderAllExercises() {
   }
 
   elements.exerciseList.replaceChildren(fragment);
+  syncCoreCompleteNote();
   renderQuickJumpStrip();
 }
 
@@ -1501,18 +1750,9 @@ function buildCheckinMarkdown(
 
   for (const exercise of targetProgram.exercises) {
     const exState = targetSession.exercises[exercise.id];
-    const doneSets = exState.sets.filter(Boolean).length;
     const optionalLabel = exercise.optional ? " *(Optional)*" : "";
-    const swapLabel =
-      exercise.altVideo && exState.videoMode === "alt"
-        ? ` [${exercise.altVideo.label}]`
-        : "";
-    const trimmedNote = exState.note.trim();
-    const noteSuffix = trimmedNote ? ` — ${trimmedNote}` : "";
-
-    lines.push(
-      `- **${exercise.name}**${optionalLabel}${swapLabel}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteSuffix}`,
-    );
+    const name = `- **${exercise.name}**${optionalLabel}`;
+    lines.push(formatExerciseLogLine(exercise, exState, name));
   }
 
   return lines.join("\n");
@@ -1533,32 +1773,48 @@ async function copyTextToClipboard(text) {
   textarea.style.position = "fixed";
   textarea.style.top = "-9999px";
   textarea.style.opacity = "0";
-  document.body.appendChild(textarea);
+  const parent = elements.historyDialog.open ? elements.historyDialog : document.body;
+  const previousFocus = document.activeElement;
+  parent.appendChild(textarea);
   textarea.select();
   textarea.setSelectionRange(0, text.length);
 
   let copied = false;
   try {
     copied = document.execCommand("copy");
+  } catch {
+    copied = false;
   } finally {
-    document.body.removeChild(textarea);
+    textarea.remove();
+    previousFocus?.focus({ preventScroll: true });
   }
   return copied;
 }
 
-function dismissToast() {
-  if (toastTimeoutId !== null) {
-    window.clearTimeout(toastTimeoutId);
-    toastTimeoutId = null;
+const toastTimers = new WeakMap();
+
+function dismissToast(toast) {
+  if (!toast) return;
+  const timeoutId = toastTimers.get(toast);
+  if (timeoutId !== undefined) {
+    window.clearTimeout(timeoutId);
+    toastTimers.delete(toast);
   }
-  elements.toastRegion.replaceChildren();
+  toast.remove();
 }
 
-function showToast(message, { actionLabel = null, onAction = null, durationMs = 3600 } = {}) {
-  dismissToast();
+// Replace only matching notifications so copying cannot dismiss Undo or a storage warning.
+function showToast(
+  message,
+  { actionLabel = null, onAction = null, durationMs = 3600, id = "message" } = {},
+) {
+  for (const existing of Array.from(elements.toastRegion.children)) {
+    if (existing.dataset.toastId === id) dismissToast(existing);
+  }
 
   const toast = document.createElement("div");
   toast.className = "toast";
+  toast.dataset.toastId = id;
 
   const textSpan = document.createElement("span");
   textSpan.textContent = message;
@@ -1567,13 +1823,13 @@ function showToast(message, { actionLabel = null, onAction = null, durationMs = 
   const actions = document.createElement("div");
   actions.className = "toast-actions";
 
-  if (actionLabel && typeof onAction === "function") {
+  if (actionLabel && onAction) {
     const actionBtn = document.createElement("button");
     actionBtn.type = "button";
     actionBtn.className = "toast-action-btn";
     actionBtn.textContent = actionLabel;
     actionBtn.addEventListener("click", () => {
-      dismissToast();
+      dismissToast(toast);
       onAction();
     });
     actions.appendChild(actionBtn);
@@ -1584,13 +1840,17 @@ function showToast(message, { actionLabel = null, onAction = null, durationMs = 
   closeBtn.className = "toast-dismiss-btn";
   closeBtn.setAttribute("aria-label", "Dismiss notification");
   closeBtn.textContent = "×";
-  closeBtn.addEventListener("click", dismissToast);
+  closeBtn.addEventListener("click", () => dismissToast(toast));
   actions.appendChild(closeBtn);
 
   toast.appendChild(actions);
   elements.toastRegion.appendChild(toast);
 
-  toastTimeoutId = window.setTimeout(dismissToast, durationMs);
+  toastTimers.set(
+    toast,
+    window.setTimeout(() => dismissToast(toast), durationMs),
+  );
+  return toast;
 }
 
 async function handleCopyCheckin() {
@@ -1623,57 +1883,113 @@ function disarmReset() {
   elements.resetTodayBtn.classList.remove("is-armed");
 }
 
+function exportBackup() {
+  try {
+    const backup = Object.create(null);
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key?.startsWith("gym-stuff:")) backup[key] = localStorage.getItem(key);
+    }
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = `gym-stuff-backup-${getLocalDateKey()}.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+    setDialogFeedback("Backup download started.");
+  } catch {
+    setDialogFeedback("Unable to export a backup from this browser.");
+  }
+}
+
+async function importBackup(file) {
+  let backup;
+  try {
+    backup = JSON.parse(await file.text());
+  } catch {
+    setDialogFeedback("Unable to read this file. Choose a JSON backup.");
+    return;
+  }
+
+  let sessions = 0;
+  let importedPrefs = false;
+  let failed = 0;
+  for (const [key, value] of Object.entries(isPlainObject(backup) ? backup : {})) {
+    const target = parseSessionKey(key);
+    if (!target && key !== PREFS_KEY) continue;
+    let raw;
+    try {
+      raw = typeof value === "string" ? JSON.parse(value) : value;
+    } catch {
+      continue;
+    }
+    if (!isPlainObject(raw)) continue;
+    let sanitized;
+    if (target) {
+      if (!isPlainObject(raw.exercises)) continue;
+      const hasExercise = target.program.exercises.some(({ id }) => {
+        const ex = raw.exercises[id];
+        return isPlainObject(ex) && (
+          Array.isArray(ex.sets) || typeof ex.note === "string" || Number.isFinite(ex.weightKg)
+        );
+      });
+      if (!hasExercise) continue;
+      sanitized = sanitizeSession(raw, target.program);
+    } else {
+      if (typeof raw.soundEnabled !== "boolean" && !isPlainObject(raw.collapsed)) continue;
+      sanitized = sanitizePrefs(raw);
+    }
+    if (!safeSetItem(key, JSON.stringify(sanitized))) {
+      failed++;
+    } else if (target) {
+      sessions++;
+    } else {
+      importedPrefs = true;
+    }
+  }
+
+  if (!sessions && !importedPrefs) {
+    setDialogFeedback(failed ? "Unable to save the backup." : "No valid sessions or preferences found.");
+    return;
+  }
+
+  prefs = loadPrefs();
+  reloadActiveSession();
+  renderTimerBanner();
+  const summary = `Imported ${sessions} session${sessions === 1 ? "" : "s"}${importedPrefs ? " and preferences" : ""}.`;
+  setDialogFeedback(failed ? `${summary} ${failed} entries could not be saved.` : summary);
+}
+
 function scanHistoryEntries() {
-  const keyPattern = new RegExp(
-    `^${escapeRegExp(STORAGE_PREFIX)}:([^:]+):(\\d{4}-\\d{2}-\\d{2})$`,
-  );
   const entries = [];
 
   try {
     for (let i = 0; i < window.localStorage.length; i += 1) {
       const storageKey = window.localStorage.key(i);
       if (!storageKey) continue;
-      const match = keyPattern.exec(storageKey);
-      if (!match) continue;
-
-      const [, rawProgramId, dateKey] = match;
-      const program = findProgramById(rawProgramId);
-      if (!program || !isValidDateKey(dateKey)) continue;
-
-      let parsed;
-      try {
-        const raw = window.localStorage.getItem(storageKey);
-        if (!raw) continue;
-        parsed = JSON.parse(raw);
-      } catch {
-        continue;
-      }
-
-      if (!isPlainObject(parsed)) continue;
-      const sanitized = sanitizeSession(parsed, program);
-
-      let totalDoneSets = 0;
-      let hasNotes = false;
-      for (const exercise of program.exercises) {
-        const exState = sanitized.exercises[exercise.id];
-        if (!exState) continue;
-        totalDoneSets += exState.sets.filter(Boolean).length;
-        if (exState.note.trim().length > 0) {
-          hasNotes = true;
-        }
-      }
-
-      if (totalDoneSets === 0 && !hasNotes) {
-        continue;
-      }
+      const target = parseSessionKey(storageKey);
+      if (!target) continue;
+      const { program, dateKey } = target;
+      const sanitized = readStoredSessionOnly(program, dateKey);
+      if (!sanitized) continue;
 
       const counts = countSets(program, sanitized);
+      const totalDoneSets = counts.done + counts.optDone;
+      if (!totalDoneSets && !Object.values(sanitized.exercises).some((ex) => ex.note.trim())) {
+        continue;
+      }
+      let status = "note";
+      if (counts.total > 0 && counts.done === counts.total) {
+        status = "completed";
+      } else if (totalDoneSets > 0) {
+        status = "started";
+      }
       entries.push({
         program,
         dateKey,
         session: sanitized,
         counts,
-        status: counts.total > 0 && counts.done === counts.total ? "completed" : "started",
+        status,
       });
     }
   } catch {
@@ -1687,6 +2003,60 @@ function scanHistoryEntries() {
   });
 
   return entries;
+}
+
+function formatExerciseLogLine(exercise, exState, name = exercise.name) {
+  const doneSets = exState.sets.filter(Boolean).length;
+  const trimmedNote = exState.note.trim();
+  const swapText =
+    exercise.altVideo && exState.videoMode === "alt"
+      ? ` [${exercise.altVideo.label}]`
+      : "";
+  const noteText = trimmedNote ? ` — ${trimmedNote}` : "";
+  const reps = exState.reps.filter((value) => value !== null);
+  const repText = reps.length ? ` (${reps.join(", ")} reps)` : "";
+  return `${name}${swapText}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${repText}${noteText}`;
+}
+
+function buildLoggedExerciseList(entry) {
+  const list = document.createElement("ul");
+  list.className = "history-exercise-list";
+  for (const exercise of entry.program.exercises) {
+    const exState = entry.session.exercises[exercise.id];
+    if (!exState) continue;
+    const doneSets = exState.sets.filter(Boolean).length;
+    if (doneSets === 0 && !exState.note.trim()) continue;
+    const li = document.createElement("li");
+    li.textContent = formatExerciseLogLine(exercise, exState);
+    list.appendChild(li);
+  }
+  return list;
+}
+
+const ENTRY_STATUS_LABELS = {
+  completed: "Completed",
+  started: "In Progress",
+  note: "Notes only",
+};
+
+function getEntryStatusClass(status) {
+  if (status === "completed") return "is-completed";
+  if (status === "started") return "is-started";
+  return "is-note";
+}
+
+function createEntryCopyButton(entry) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "entry-copy-btn";
+  button.textContent = "Copy";
+  button.setAttribute("aria-label", `Copy ${entry.program.title} check-in for ${entry.dateKey}`);
+  button.addEventListener("click", async () => {
+    const markdown = buildCheckinMarkdown(entry.program, entry.session, entry.dateKey);
+    const ok = await copyTextToClipboard(markdown);
+    setDialogFeedback(ok ? `Copied check-in for ${entry.dateKey}.` : "Unable to copy to clipboard.");
+  });
+  return button;
 }
 
 function renderHistoryList() {
@@ -1718,27 +2088,10 @@ function renderHistoryList() {
       entry.counts.optDone > 0 ? ` + ${entry.counts.optDone} opt` : "";
     meta.textContent = `${entry.dateKey} · ${entry.counts.done}/${entry.counts.total} core${optPart}`;
 
-    header.append(title, meta);
+    header.append(title, meta, createEntryCopyButton(entry));
     card.appendChild(header);
 
-    const list = document.createElement("ul");
-    list.className = "history-exercise-list";
-    for (const exercise of entry.program.exercises) {
-      const exState = entry.session.exercises[exercise.id];
-      const doneSets = exState.sets.filter(Boolean).length;
-      const trimmedNote = exState.note.trim();
-      if (doneSets === 0 && !trimmedNote) continue;
-
-      const li = document.createElement("li");
-      const swapText =
-        exercise.altVideo && exState.videoMode === "alt"
-          ? ` [${exercise.altVideo.label}]`
-          : "";
-      const noteText = trimmedNote ? ` — ${trimmedNote}` : "";
-      li.textContent = `${exercise.name}${swapText}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteText}`;
-      list.appendChild(li);
-    }
-
+    const list = buildLoggedExerciseList(entry);
     if (list.childElementCount > 0) {
       card.appendChild(list);
     }
@@ -1834,12 +2187,8 @@ function renderCalendarDayDetail(dateKey, entriesForDay) {
     title.textContent = entry.program.title;
 
     const statusPill = document.createElement("span");
-    statusPill.className =
-      entry.status === "completed"
-        ? "calendar-status-pill is-completed"
-        : "calendar-status-pill is-started";
-    statusPill.textContent =
-      entry.status === "completed" ? "Completed" : "In Progress";
+    statusPill.className = `calendar-status-pill ${getEntryStatusClass(entry.status)}`;
+    statusPill.textContent = ENTRY_STATUS_LABELS[entry.status] || ENTRY_STATUS_LABELS.note;
 
     titleWrap.append(dot, title, statusPill);
 
@@ -1854,23 +2203,10 @@ function renderCalendarDayDetail(dateKey, entriesForDay) {
         : "";
     meta.textContent = `${entry.counts.done}/${entry.counts.total} core${optPart}${timeLabel}`;
 
-    top.append(titleWrap, meta);
+    top.append(titleWrap, meta, createEntryCopyButton(entry));
     card.appendChild(top);
 
-    const exList = document.createElement("ul");
-    exList.className = "history-exercise-list";
-    for (const exercise of entry.program.exercises) {
-      const exState = entry.session.exercises[exercise.id];
-      const doneSets = exState.sets.filter(Boolean).length;
-      const trimmedNote = exState.note.trim();
-      if (doneSets === 0 && !trimmedNote) continue;
-
-      const li = document.createElement("li");
-      const noteText = trimmedNote ? ` — ${trimmedNote}` : "";
-      li.textContent = `${exercise.name}: ${doneSets}/${exercise.targetSets} sets @ ${formatWeight(exState.weightKg)} kg${noteText}`;
-      exList.appendChild(li);
-    }
-
+    const exList = buildLoggedExerciseList(entry);
     if (exList.childElementCount > 0) {
       card.appendChild(exList);
     }
@@ -1906,6 +2242,7 @@ function renderCalendar() {
   let monthCompleted = 0;
   for (const entry of entries) {
     if (!entry.dateKey.startsWith(monthPrefix)) continue;
+    if (entry.status === "note") continue;
     monthWorkouts += 1;
     if (entry.status === "completed") {
       monthCompleted += 1;
@@ -1953,7 +2290,7 @@ function renderCalendar() {
         ? dayEntries
             .map(
               (entry) =>
-                `${entry.program.shortTitle || entry.program.title} (${entry.status})`,
+                `${entry.program.shortTitle || entry.program.title} (${ENTRY_STATUS_LABELS[entry.status] || entry.status})`,
             )
             .join(", ")
         : "Rest day";
@@ -1970,8 +2307,7 @@ function renderCalendar() {
       for (const entry of dayEntries) {
         const badge = document.createElement("span");
         const typeClass = getProgramCalendarClass(entry.program.id);
-        const statusClass =
-          entry.status === "completed" ? "is-completed" : "is-started";
+        const statusClass = getEntryStatusClass(entry.status);
         badge.className = `cal-badge ${typeClass} ${statusClass}`;
         const shortName = entry.program.shortTitle || entry.program.title;
         badge.textContent =
@@ -2090,12 +2426,18 @@ function renderProgramSwitcher() {
       ? session
       : readStoredSessionOnly(item, currentDateKey);
     if (itemSession) {
-      const { done, total } = countSets(item, itemSession);
+      const { done, total, optDone } = countSets(item, itemSession);
       if (done > 0) {
         const badge = document.createElement("span");
         badge.className = done === total && total > 0 ? "tab-badge is-done" : "tab-badge";
         badge.textContent = done === total && total > 0 ? "✓" : `${done}/${total}`;
         badge.setAttribute("aria-label", `${done} of ${total} core sets completed`);
+        btn.appendChild(badge);
+      } else if (optDone > 0) {
+        const badge = document.createElement("span");
+        badge.className = "tab-badge is-optional";
+        badge.textContent = `+${optDone} opt`;
+        badge.setAttribute("aria-label", `${optDone} optional sets completed`);
         btn.appendChild(badge);
       }
     }
@@ -2111,35 +2453,110 @@ function renderProgramSwitcher() {
   }
 }
 
-function switchProgram(nextProgram, { updateHash = true, scrollTop = true } = {}) {
-  if (!nextProgram || nextProgram.id === activeProgram.id) return;
+function hasDeepLinkQuery() {
+  const params = new URLSearchParams(window.location.search);
+  return params.has("program") || params.has("workout");
+}
 
-  activeProgram = nextProgram;
-
+/** Drop ?program= / ?workout= (keeping any other params) so reloads honour the hash. */
+function clearDeepLinkQuery(hash = window.location.hash) {
+  if (!hasDeepLinkQuery()) return;
+  const params = new URLSearchParams(window.location.search);
+  params.delete("program");
+  params.delete("workout");
+  const query = params.toString();
   try {
-    window.localStorage.setItem(ACTIVE_PROGRAM_KEY, activeProgram.id);
+    window.history.replaceState(
+      null,
+      "",
+      `${window.location.pathname}${query ? `?${query}` : ""}${hash}`,
+    );
   } catch {
   }
+}
 
-  if (updateHash) {
-    try {
-      window.history.replaceState(null, "", `${window.location.pathname}#${activeProgram.id}`);
-    } catch {
-    }
-  }
+function isSessionInProgress(targetSession = session) {
+  const { done, total, optDone } = countSets(activeProgram, targetSession);
+  return done + optDone > 0 && !(total > 0 && done === total);
+}
 
-  currentDateKey = getLocalDateKey();
-  session = loadSession(activeProgram, currentDateKey);
+function shouldDeferDayRollover() {
+  return isSessionInProgress() || timer.status === "running";
+}
+
+function setCurrentDateKey(nextKey) {
+  pendingRolloverKey = null;
+  if (nextKey === currentDateKey) return;
+  currentDateKey = nextKey;
+  calendarYear = Number(nextKey.slice(0, 4));
+  calendarMonth = Number(nextKey.slice(5, 7)) - 1;
+  selectedCalendarDateKey = nextKey;
+  const rolloverToast = elements.toastRegion.querySelector('[data-toast-id="day-rollover"]');
+  if (rolloverToast) dismissToast(rolloverToast);
+}
+
+function notifyPendingDayRollover(latestKey) {
+  pendingRolloverKey = latestKey;
+  showToast("New day started — you're still on yesterday's workout.", {
+    actionLabel: "Switch to Today",
+    id: "day-rollover",
+    durationMs: ROLLOVER_TOAST_TIMEOUT_MS,
+    onAction: () => applyDayRollover(getLocalDateKey()),
+  });
+}
+
+function resetSessionView() {
   expandedVideos.clear();
   exerciseFilter = "all";
   hiddenCompletedInFilter.clear();
   updateFilterButtons();
   disarmReset();
-  renderProgramHeader();
+}
+
+function reloadActiveSession() {
+  ({ session, prior } = loadSession());
+  resetSessionView();
   renderProgramSwitcher();
   renderProgress();
   renderAllExercises();
-  updateDocumentTitle();
+  if (elements.historyDialog.open) {
+    elements.checkinPreview.textContent = buildCheckinMarkdown();
+    if (!elements.dialogPanelCalendar.hidden) renderCalendar();
+    if (!elements.dialogPanelHistory.hidden) renderHistoryList();
+  }
+}
+
+function applyDayRollover(latestKey) {
+  setCurrentDateKey(latestKey);
+  reloadActiveSession();
+}
+
+function switchProgram(nextProgram, { updateHash = true, scrollTop = true } = {}) {
+  if (!nextProgram || nextProgram.id === activeProgram.id) return;
+
+  // Decide the date against the session being left: an in-progress workout (or
+  // running timer) pins the current day until the user opts into "today".
+  const latestKey = getLocalDateKey();
+  if (latestKey !== currentDateKey) {
+    if (shouldDeferDayRollover()) {
+      notifyPendingDayRollover(latestKey);
+    } else {
+      setCurrentDateKey(latestKey);
+    }
+  }
+
+  activeProgram = nextProgram;
+  safeSetItem(ACTIVE_PROGRAM_KEY, activeProgram.id);
+
+  if (updateHash) {
+    try {
+      window.history.replaceState(null, "", `#${activeProgram.id}`);
+    } catch {
+    }
+  }
+
+  renderProgramHeader();
+  reloadActiveSession();
 
   if (scrollTop) {
     window.scrollTo({
@@ -2151,22 +2568,24 @@ function switchProgram(nextProgram, { updateHash = true, scrollTop = true } = {}
 
 function handleDayRolloverIfNeeded() {
   const latestKey = getLocalDateKey();
-  if (latestKey !== currentDateKey) {
-    currentDateKey = latestKey;
-    session = loadSession(activeProgram, currentDateKey);
-    expandedVideos.clear();
-    exerciseFilter = "all";
-    hiddenCompletedInFilter.clear();
-    updateFilterButtons();
-    disarmReset();
-    renderProgramSwitcher();
-    renderProgress();
-    renderAllExercises();
-    updateDocumentTitle();
+  if (latestKey === currentDateKey) {
+    pendingRolloverKey = null;
+    return;
   }
+  if (shouldDeferDayRollover()) {
+    notifyPendingDayRollover(latestKey);
+    return;
+  }
+  applyDayRollover(latestKey);
 }
 
 function init() {
+  safeSetItem(ACTIVE_PROGRAM_KEY, activeProgram.id);
+  if (hasDeepLinkQuery()) {
+    clearDeepLinkQuery(`#${activeProgram.id}`);
+  }
+  hydrateTimer();
+
   renderProgramHeader();
   renderProgramSwitcher();
   renderProgress();
@@ -2174,13 +2593,30 @@ function init() {
   renderAllExercises();
   updateDockClearance();
 
+  if ("serviceWorker" in navigator && window.location.protocol !== "file:") {
+    try {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    } catch {
+      // Storage-restricted contexts can block access synchronously.
+    }
+  }
+
   window.addEventListener("resize", updateDockClearance);
 
   window.addEventListener("hashchange", () => {
+    clearDeepLinkQuery();
     const hashId = window.location.hash.replace(/^#/, "");
     const target = findProgramById(hashId);
     if (target) {
       switchProgram(target, { updateHash: false });
+    }
+  });
+
+  window.addEventListener("storage", (event) => {
+    if (event.key === TIMER_KEY) {
+      applyExternalTimer(parseStoredTimer(event.newValue));
+    } else if (event.key === null) {
+      applyExternalTimer({ status: "idle" });
     }
   });
 
@@ -2233,6 +2669,14 @@ function init() {
     calendarMonth = Number(currentDateKey.slice(5, 7)) - 1;
     selectedCalendarDateKey = currentDateKey;
     renderCalendar();
+  });
+
+  elements.exportJsonBtn.addEventListener("click", exportBackup);
+  elements.importJsonBtn.addEventListener("click", () => elements.importJsonFile.click());
+  elements.importJsonFile.addEventListener("change", () => {
+    const [file] = elements.importJsonFile.files;
+    elements.importJsonFile.value = "";
+    if (file) importBackup(file);
   });
 
   elements.dialogCopyBtn.addEventListener("click", async () => {
@@ -2309,16 +2753,14 @@ function init() {
       programTitle: activeProgram.title,
       dateKey: currentDateKey,
       sessionSnapshot: cloneSessionData(session),
+      collapsedIds: getCollapsedIds(),
       hadSavedEntry,
     };
 
     session = createDefaultSession(activeProgram);
     saveSession();
-    expandedVideos.clear();
-    clearCollapsedForCurrentSession();
-    exerciseFilter = "all";
-    hiddenCompletedInFilter.clear();
-    updateFilterButtons();
+    resetSessionView();
+    setCollapsedIds([]);
     dismissRestTimer();
     renderProgramSwitcher();
     renderProgress();
@@ -2327,20 +2769,16 @@ function init() {
 
     showToast(`${activeProgram.title} reset for today.`, {
       actionLabel: "Undo",
+      id: `reset-${undoSnapshot.programId}-${undoSnapshot.dateKey}`,
       durationMs: UNDO_TOAST_TIMEOUT_MS,
       onAction: () => {
-        try {
-          const key = getStorageKey(undoSnapshot.programId, undoSnapshot.dateKey);
-          if (undoSnapshot.hadSavedEntry) {
-            window.localStorage.setItem(
-              key,
-              JSON.stringify(undoSnapshot.sessionSnapshot),
-            );
-          } else {
-            window.localStorage.removeItem(key);
-          }
-        } catch {
+        const key = getStorageKey(undoSnapshot.programId, undoSnapshot.dateKey);
+        if (undoSnapshot.hadSavedEntry) {
+          safeSetItem(key, JSON.stringify(undoSnapshot.sessionSnapshot));
+        } else {
+          safeRemoveItem(key);
         }
+        setCollapsedIds(undoSnapshot.collapsedIds, undoSnapshot.programId, undoSnapshot.dateKey);
 
         if (
           activeProgram.id === undoSnapshot.programId &&
@@ -2358,10 +2796,17 @@ function init() {
     });
   });
 
+  window.setInterval(() => {
+    if (!document.hidden && (!pendingRolloverKey || !shouldDeferDayRollover())) {
+      handleDayRolloverIfNeeded();
+    }
+  }, 60000);
+
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
-      handleDayRolloverIfNeeded();
+      // Settle an expired timer first so it doesn't needlessly pin yesterday.
       syncTimer();
+      handleDayRolloverIfNeeded();
     }
   });
 }

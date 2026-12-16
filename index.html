@@ -16,7 +16,7 @@
     <meta name="apple-mobile-web-app-title" content="Gym Stuff" />
     <title>Gym Stuff</title>
     <link rel="icon" href="assets/icon.svg" type="image/svg+xml" />
-    <link rel="apple-touch-icon" href="assets/icon.svg" />
+    <link rel="apple-touch-icon" href="assets/icon-180.png" />
     <link rel="manifest" href="manifest.webmanifest" />
     <link rel="stylesheet" href="styles.css" />
   </head>
@@ -312,6 +312,12 @@
         </div>
 
         <div id="dialog-panel-history" class="dialog-panel" role="tabpanel" aria-labelledby="dialog-tab-history" hidden>
+          <div class="dialog-actions-row">
+            <button type="button" class="action-btn secondary-btn" id="export-json-btn">Export JSON</button>
+            <button type="button" class="action-btn secondary-btn" id="import-json-btn">Import JSON</button>
+            <input id="import-json-file" type="file" accept=".json,application/json" hidden />
+          </div>
+          <p class="backup-note">Import replaces matching sessions and saved preferences on this device.</p>
           <div id="history-list" class="history-list"></div>
         </div>
       </div>

@@ -16,13 +16,23 @@ Mobile workout tracker, structured programs, and Apple Notes sync script.
 
 ## Apple Notes Sync
 ```bash
-node scripts/sync-apple-note.mjs --url "https://jimsterz.github.io/gym-stuff/" --mode notes
-# Or copy Rich Text with clickable links to clipboard:
-node scripts/sync-apple-note.mjs --url "https://jimsterz.github.io/gym-stuff/" --mode clipboard
+# Push Program sync (default program):
+node scripts/sync-apple-note.mjs --program push --url "https://jimsterz.github.io/gym-stuff/#push" --mode notes
+# Or copy Rich Text with clickable links to clipboard (macOS only):
+node scripts/sync-apple-note.mjs --program push --url "https://jimsterz.github.io/gym-stuff/#push" --mode clipboard
 
 # Pull Program sync:
 node scripts/sync-apple-note.mjs --program pull --url "https://jimsterz.github.io/gym-stuff/#pull" --mode notes
 
 # Legs Program sync:
 node scripts/sync-apple-note.mjs --program legs --url "https://jimsterz.github.io/gym-stuff/#legs" --mode notes
+
+# Sync every program (appends #<program.id> to --url when it has no hash):
+node scripts/sync-apple-note.mjs --program all --url "https://jimsterz.github.io/gym-stuff/" --mode notes
+
+# Validate data/workouts.js (unique IDs, numeric order, altVideo needs video.label, valid URLs):
+node scripts/sync-apple-note.mjs --mode check
+
+# Preview generated HTML without touching Notes (works on any OS):
+node scripts/sync-apple-note.mjs --program push --mode html
 ```

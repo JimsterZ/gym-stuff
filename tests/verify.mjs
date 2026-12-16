@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import http from "node:http";
 import path from "node:path";
@@ -20,6 +21,7 @@ const MIME_TYPES = {
   ".css": "text/css; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
   ".mjs": "application/javascript; charset=utf-8",
+  ".png": "image/png",
   ".svg": "image/svg+xml",
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".json": "application/json; charset=utf-8",
@@ -222,6 +224,16 @@ async function testGroup1RuntimeAndViewports(browser, baseUrl) {
       await page.locator("#history-dialog").waitFor({ state: "hidden" });
     });
   }
+  await withPage(browser, {}, async (page, context) => {
+    await page.goto(`${baseUrl}/index.html#push`);
+    await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller));
+    assert.equal(await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"), "assets/icon-180.png");
+    await context.setOffline(true);
+    const response = await page.reload();
+    assert.equal(response.fromServiceWorker(), true);
+    await page.locator(".set-btn").first().click();
+    assert.equal(await page.locator("#sets-counter").textContent(), "1 / 15 sets");
+  });
 }
 
 async function testGroup2ProgramSwitchingAndDeepLinking(browser, baseUrl) {
@@ -241,19 +253,24 @@ async function testGroup2ProgramSwitchingAndDeepLinking(browser, baseUrl) {
     assert.match(await page.locator("#workout-title").textContent(), /Legs Session/);
   });
 
-  // ?program=pull and replaceState query clearing on switchProgram
+  // Normalize query links before a subsequent hash navigation and reload.
   await withPage(browser, {}, async (page) => {
     await page.goto(`${baseUrl}/index.html?program=pull`, { waitUntil: "networkidle" });
     assert.match(await page.locator("#workout-title").textContent(), /Pull Session/);
 
-    await page.locator(".program-tab").first().click();
-    assert.match(await page.locator("#workout-title").textContent(), /Push Session/);
-    const loc = await page.evaluate(() => ({
-      search: window.location.search,
-      hash: window.location.hash,
-    }));
-    assert.equal(loc.search, "", "switchProgram should clear ?program= query via replaceState");
-    assert.equal(loc.hash, "#push");
+    assert.equal(page.url(), `${baseUrl}/index.html#pull`);
+    assert.equal(await page.evaluate(() => localStorage.getItem("gym-stuff:active-program:v1")), "pull");
+    await page.evaluate(() => { location.hash = "push"; });
+    await page.locator("#workout-title", { hasText: "Push Session" }).waitFor();
+    await page.reload();
+    assert.equal(page.url(), `${baseUrl}/index.html#push`);
+    assert.equal(await page.locator("#workout-title").textContent(), "Push Session");
+    await page.evaluate(() => {
+      history.replaceState(null, "", "?program=push&workout=pull&other=1#push");
+      location.hash = "legs";
+    });
+    await page.locator("#workout-title", { hasText: "Legs Session" }).waitFor();
+    assert.equal(page.url(), `${baseUrl}/index.html?other=1#legs`);
   });
 
   // ?workout=legs and hashchange + invalid hash fallback + tab badges
@@ -457,16 +474,19 @@ async function testGroup3SessionPersistenceAndSanitization(browser, baseUrl) {
   await withPage(browser, {}, async (page) => {
     await page.goto(`${baseUrl}/index.html#push`, { waitUntil: "networkidle" });
     await page.evaluate(
-      ({ today, yesterday, future, corrupt }) => {
-        window.localStorage.removeItem(`gym-stuff:session:v1:push:${today}`);
+      ({ today, yesterday, earlier, future, corrupt }) => {
+        localStorage.setItem(`gym-stuff:session:v1:push:${today}`, "{corrupt");
+        localStorage.setItem(`gym-stuff:session:v1:push:${yesterday}`, JSON.stringify({
+          exercises: { "chest-press": { weightKg: 60, sets: [false, false, false] } },
+        }));
         window.localStorage.setItem(
-          `gym-stuff:session:v1:push:${yesterday}`,
+          `gym-stuff:session:v1:push:${earlier}`,
           JSON.stringify({
             exercises: {
               "chest-press": {
                 weightKg: 72.5,
                 sets: [true, true, true],
-                note: "Yesterday note",
+                note: "Seat pin 5",
                 videoMode: "primary",
               },
               "pec-deck": {
@@ -488,7 +508,7 @@ async function testGroup3SessionPersistenceAndSanitization(browser, baseUrl) {
         );
         window.localStorage.setItem(`gym-stuff:session:v1:push:${corrupt}`, "{bad-json");
       },
-      { today: todayKey, yesterday: yesterdayKey, future: futureKey, corrupt: oldCorruptKey },
+      { today: todayKey, yesterday: yesterdayKey, earlier: getRelativeDateKey(-2), future: futureKey, corrupt: oldCorruptKey },
     );
 
     await page.reload({ waitUntil: "networkidle" });
@@ -496,11 +516,13 @@ async function testGroup3SessionPersistenceAndSanitization(browser, baseUrl) {
     const card3 = page.locator(".exercise-card").nth(2);
 
     assert.equal(await card1.locator(".weight-input").inputValue(), "72.5");
+    assert.equal(await card1.locator(".last-session-chip").textContent(), "Last: 72.5 kg (3/3)");
+    assert.equal(await card1.locator(".last-session-note").textContent(), "Seat pin 5");
     assert.equal(await card1.locator(".note-input").inputValue(), "");
     assert.equal(await card1.locator(".set-btn").nth(0).getAttribute("aria-pressed"), "false");
     assert.equal(await card3.locator(".swap-btn").nth(1).getAttribute("aria-pressed"), "true");
 
-    // Confirm Reset Today -> stays reset after reload (does not re-seed yesterday's 72.5)
+    // Confirm Reset Today -> stays reset after reload (does not re-seed the prior 72.5)
     await page.locator("#reset-today-btn").click();
     assert.match(await page.locator("#reset-today-btn").textContent(), /Confirm Reset/i);
     await page.locator("#reset-today-btn").click();
@@ -577,6 +599,69 @@ async function testGroup4RestTimerAndControls(browser, baseUrl) {
     await banner.waitFor({ state: "visible" });
     assert.equal(await page.locator("#sets-counter").textContent().then((s) => s?.trim().startsWith("0")), true);
   });
+  await withPage(browser, { reducedMotion: true }, async (page, context, errors) => {
+    const start = new Date(2026, 6, 10, 12);
+    await page.clock.setFixedTime(start);
+    await page.goto(`${baseUrl}/index.html#push`);
+    const first = page.locator(".set-btn").first();
+    const clock = page.locator("#rest-time");
+    await first.click();
+    assert.match(await page.locator("#rest-label").textContent(), /Next: Set 2/);
+    await first.click();
+    assert.match(await page.locator("#rest-label").textContent(), /Next: Set 1/);
+    await page.clock.setFixedTime(new Date(+start + 110000));
+    await page.reload();
+    assert.equal(await clock.textContent(), "00:10");
+    await page.locator("#rest-minus").click();
+    assert.equal(await clock.textContent(), "Rest Done");
+    assert.equal(await page.locator("#rest-banner").evaluate((el) => getComputedStyle(el).animationName), "none");
+    assert.equal(await page.locator("#rest-minus").isDisabled(), true);
+    await page.locator("#rest-plus").click();
+    assert.equal(await clock.textContent(), "00:30");
+
+    // Jump past the deadline and dispatch visibilitychange in the same task.
+    await page.evaluate(() => {
+      const now = Date.now();
+      Date.now = () => now + 72000;
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    assert.equal(await clock.textContent(), "Rest Done (+0:42)");
+    await page.locator("#sr-announcer", { hasText: "Rest done." }).waitFor({ state: "attached" });
+    await page.clock.setFixedTime(new Date(+start + 182000));
+    await page.reload();
+    assert.equal(await clock.textContent(), "Rest Done (+0:42)");
+
+    const other = await context.newPage();
+    await installExternalRoutes(other);
+    other.on("pageerror", (e) => errors.pageErrors.push(e.message));
+    other.on("console", (msg) => {
+      if (msg.type() === "error") errors.consoleErrors.push(msg.text());
+    });
+    await other.goto(`${baseUrl}/index.html#pull`);
+    await other.locator("#rest-plus").click();
+    await page.locator("#rest-time", { hasText: "00:30" }).waitFor();
+    await page.locator("#rest-dismiss").click();
+    await other.locator("#rest-banner").waitFor({ state: "hidden" });
+    assert.equal(await other.evaluate(() => localStorage.getItem("gym-stuff:timer:v1")), null);
+  });
+
+  await withPage(browser, {}, async (page) => {
+    await page.clock.setFixedTime(new Date(2026, 0, 31, 23, 59));
+    await page.goto(`${baseUrl}/index.html#push`);
+    await page.locator(".set-btn").first().click();
+    await page.locator("#rest-dismiss").click();
+    await page.clock.setFixedTime(new Date(2026, 1, 1, 0, 1));
+    await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
+    assert.equal(await page.locator("#session-date").getAttribute("datetime"), "2026-01-31");
+    assert.match(await page.locator("#sets-counter").textContent(), /^1 /);
+    await page.getByRole("button", { name: "Switch to Today" }).click();
+    assert.equal(await page.locator("#session-date").getAttribute("datetime"), "2026-02-01");
+    assert.match(await page.locator("#sets-counter").textContent(), /^0 /);
+    await page.locator("#session-date-btn").click();
+    assert.equal(await page.locator(".calendar-day.is-selected").getAttribute("data-date"), "2026-02-01");
+    await page.locator("#calendar-prev-btn").click();
+    assert.equal(await page.locator('[data-date="2026-01-31"] .is-started').count(), 1);
+  });
 }
 
 async function testGroup5FilteringCollapseSwapVideo(browser, baseUrl) {
@@ -642,12 +727,26 @@ async function testGroup5FilteringCollapseSwapVideo(browser, baseUrl) {
     );
 
     // Video facade mounts youtube-nocookie.com iframe and hides on Hide Video
+    let releaseEmbed;
+    const stalled = new Promise((resolve) => { releaseEmbed = resolve; });
+    await page.route("**/embed/VesHgJR14E8?*", async (route) => {
+      await stalled;
+      await route.fulfill({ contentType: "text/html", body: "<p>Ready</p>" });
+    });
     await card3.locator(".video-facade-btn").click();
     const iframe = card3.locator('iframe[src*="youtube-nocookie.com/embed/VesHgJR14E8"]');
     await iframe.waitFor({ state: "visible" });
+    const hint = card3.locator(".video-loading-hint");
+    assert.match(await hint.textContent(), /Open in YouTube/);
+    releaseEmbed();
+    await hint.waitFor({ state: "detached" });
+    await swapBtns.first().click();
+    assert.equal(await iframe.count(), 0);
+    assert.equal(await card3.locator("iframe").count(), 1);
+    assert.match(await card3.locator("iframe").getAttribute("src"), /embed\/a9vQ_hwIksU/);
 
     await card3.locator("button", { hasText: /hide video/i }).click();
-    await iframe.waitFor({ state: "hidden" });
+    await card3.locator("iframe").waitFor({ state: "detached" });
     await card3.locator(".video-facade-btn").waitFor({ state: "visible" });
 
     // Collapsed card with pre-existing multi-line note auto-sizes textarea when manually expanded
@@ -818,6 +917,25 @@ async function testGroup6CheckinHistoryAndResetUndo(browser, baseUrl) {
       "Expected AbortError on navigator.share to be silently ignored",
     );
 
+    await page.evaluate(() => {
+      navigator.share = async () => { throw new Error("Sharing blocked"); };
+    });
+    await dialogShareBtn.click();
+    assert.equal(await page.evaluate(() => window.__copiedTexts.at(-1)), expectedMarkdown);
+    assert.match(await dialog.locator("#dialog-feedback").textContent(), /Sharing unavailable.*copied/);
+
+    await page.evaluate(() => {
+      navigator.clipboard.writeText = async () => { throw new Error("Clipboard blocked"); };
+      document.execCommand = (command) => {
+        if (command !== "copy") return false;
+        window.__fallbackCopy = window.getSelection().toString();
+        return true;
+      };
+    });
+    await dialogCopyBtn.click();
+    assert.equal(await page.evaluate(() => window.__fallbackCopy), expectedMarkdown);
+    assert.match(await dialog.locator("#dialog-feedback").textContent(), /Copied/);
+
     // Escape closes dialog and returns focus to #history-btn
     await page.keyboard.press("Escape");
     await dialog.waitFor({ state: "hidden" });
@@ -839,6 +957,7 @@ async function testGroup6CheckinHistoryAndResetUndo(browser, baseUrl) {
     await dialog.waitFor({ state: "hidden" });
     assert.equal(await page.evaluate(() => document.activeElement?.id), "history-btn");
 
+    await card1.locator(".card-collapse-btn").click();
     // Reset Today arm + confirm + Undo across tab switch
     await page.locator("#reset-today-btn").click();
     assert.match(await page.locator("#reset-today-btn").textContent(), /Confirm Reset/i);
@@ -848,6 +967,8 @@ async function testGroup6CheckinHistoryAndResetUndo(browser, baseUrl) {
     const undoBtn = page.locator("#toast-region button", { hasText: /undo/i });
     await undoBtn.waitFor({ state: "visible" });
 
+    await page.locator("#copy-checkin-btn").click();
+    assert.equal(await page.locator("#toast-region .toast").count(), 2);
     // Switch to Pull tab BEFORE clicking Undo
     await page.locator(".program-tab").nth(1).click();
     assert.match(await page.locator("#workout-title").textContent(), /Pull Session/);
@@ -855,9 +976,108 @@ async function testGroup6CheckinHistoryAndResetUndo(browser, baseUrl) {
 
     // Switch back to Push and confirm restored state persists
     await page.locator(".program-tab").nth(0).click();
+    assert.equal(await card1.locator(".card-collapse-btn").getAttribute("aria-expanded"), "false");
     assert.match(await page.locator("#sets-counter").textContent(), /1\s*\/\s*15/);
     assert.equal(await page.locator(".exercise-card").first().locator(".weight-input").inputValue(), "62.5");
     assert.equal(await page.locator(".exercise-card").first().locator(".note-input").inputValue(), "Seat pin 4");
+  });
+  await withPage(browser, { mockClipboard: true }, async (page) => {
+    await page.goto(`${baseUrl}/index.html#push`);
+    const key = `gym-stuff:session:v1:push:${todayKey}`;
+    const card = page.locator("#exercise-chest-press");
+    const sets = card.locator(".set-btn");
+    const reps = card.locator(".rep-input:visible");
+    assert.equal(await reps.count(), 0);
+    for (const [index, value] of ["12", "10", "9"].entries()) {
+      await sets.nth(index).click();
+      assert.equal(await reps.count(), index + 1);
+      await reps.nth(index).fill(value);
+    }
+    await page.locator("#rest-sound-toggle").click();
+    await page.reload();
+    assert.deepEqual(await reps.evaluateAll((els) => els.map((el) => el.value)), ["12", "10", "9"]);
+    await page.locator("#copy-checkin-btn").click();
+    assert.match(await page.evaluate(() => window.__copiedTexts[0]), /3\/3 sets @ 60 kg \(12, 10, 9 reps\)/);
+    await page.evaluate(() => {
+      localStorage.setItem("other-app", "private");
+      localStorage.setItem("gym-stuff:future-key", "unknown");
+    });
+
+    await page.locator("#history-btn").click();
+    await page.locator("#dialog-tab-history").click();
+    const downloadPromise = page.waitForEvent("download");
+    await page.locator("#export-json-btn").click();
+    const download = await downloadPromise;
+    assert.equal(download.suggestedFilename(), `gym-stuff-backup-${todayKey}.json`);
+    const backup = JSON.parse(await fs.readFile(await download.path(), "utf8"));
+    assert.deepEqual(backup, await page.evaluate(() => Object.fromEntries(
+      Object.entries(localStorage).filter(([key]) => key.startsWith("gym-stuff:")),
+    )));
+    assert.deepEqual(JSON.parse(backup[key]).exercises["chest-press"].reps, [12, 10, 9]);
+
+    await page.evaluate(() => localStorage.clear());
+    await page.reload();
+    assert.equal(await reps.count(), 0);
+    await page.locator("#history-btn").click();
+    await page.locator("#dialog-tab-history").click();
+    const chooser = page.waitForEvent("filechooser");
+    await page.locator("#import-json-btn").click();
+    await (await chooser).setFiles(await download.path());
+    const feedback = page.locator("#dialog-feedback");
+    await feedback.filter({ hasText: "Imported 1 session and preferences." }).waitFor();
+    assert.match(await page.locator(".history-entry").textContent(), /12, 10, 9 reps/);
+    assert.equal(await page.evaluate(() => localStorage.getItem("gym-stuff:future-key")), null);
+    assert.equal(await page.evaluate(() => localStorage.getItem("gym-stuff:timer:v1")), null);
+    await page.locator("#dialog-tab-checkin").click();
+    assert.match(await page.locator("#checkin-preview").textContent(), /12, 10, 9 reps/);
+    await page.keyboard.press("Escape");
+    assert.equal(await reps.first().inputValue(), "12");
+    assert.equal(await page.locator("#rest-sound-toggle").getAttribute("aria-pressed"), "false");
+    await page.reload();
+    assert.equal(await reps.last().inputValue(), "9");
+    await sets.last().click();
+    assert.equal(await reps.count(), 2);
+    await sets.last().click();
+    assert.equal(await reps.last().inputValue(), "");
+
+    // Ignore foreign and malformed keys. Sanitize values in recognized sessions.
+    await page.locator("#history-btn").click();
+    await page.locator("#dialog-tab-history").click();
+    const input = page.locator("#import-json-file");
+    const upload = (body) => input.setInputFiles({
+      name: "test.json", mimeType: "application/json", buffer: Buffer.from(body),
+    });
+    await upload("{bad");
+    await feedback.filter({ hasText: "Unable to read" }).waitFor();
+    const dirty = JSON.parse(backup[key]);
+    dirty.exercises["chest-press"].reps = [0, 101, 2.5];
+    dirty.exercises["chest-press"].weightKg = -1;
+    await upload(JSON.stringify({
+      [key]: JSON.stringify(dirty),
+      "other-app": "overwrite",
+      "gym-stuff:session:v1:push:2026-02-31": dirty,
+      "gym-stuff:session:v1:unknown:2026-02-28": dirty,
+      "gym-stuff:session:v1:pull:2026-02-28": "{bad",
+    }));
+    await feedback.filter({ hasText: "Imported 1 session." }).waitFor();
+    const result = await page.evaluate((key) => JSON.parse(localStorage.getItem(key)), key);
+    assert.deepEqual(result.exercises["chest-press"].reps, [0, null, null]);
+    assert.equal(result.exercises["chest-press"].weightKg, 60);
+    assert.equal(await page.evaluate(() => localStorage.getItem("other-app")), null);
+    assert.equal(await page.locator(".history-entry").count(), 1);
+  });
+
+  await withPage(browser, {}, async (page) => {
+    await page.goto(`${baseUrl}/index.html#push`);
+    await page.evaluate(() => {
+      Storage.prototype.setItem = () => { throw new DOMException("Full", "QuotaExceededError"); };
+    });
+    await page.locator(".set-btn").first().click();
+    const warning = page.locator(".toast", { hasText: "Couldn't save" });
+    await warning.locator(".toast-dismiss-btn").click();
+    await page.locator(".set-btn").nth(1).click();
+    assert.equal(await warning.count(), 0);
+    assert.match(await page.locator("#sets-counter").textContent(), /^2 /);
   });
 }
 
@@ -872,6 +1092,12 @@ async function testGroup7LayoutAndAccessibility(browser, baseUrl) {
     await withPage(browser, { viewport: vp, mockClipboard: true }, async (page) => {
       await page.goto(`${baseUrl}/index.html#push`, { waitUntil: "networkidle" });
 
+      await page.evaluate((date) => {
+        localStorage.setItem(`gym-stuff:session:v1:push:${date}`, JSON.stringify({
+          exercises: { "chest-press": { sets: [true], note: "x".repeat(500), weightKg: 80 } },
+        }));
+      }, getRelativeDateKey(-1));
+      await page.reload();
       // 1. No horizontal overflow (idle)
       const idleOverflow = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
@@ -925,13 +1151,14 @@ async function testGroup7LayoutAndAccessibility(browser, baseUrl) {
           }
           const rect = el.getBoundingClientRect();
           if (rect.width === 0 && rect.height === 0) continue;
-          if (rect.height < 43.5) {
+          if (rect.height < 44 || rect.width < 44) {
             bad.push({
               tag: el.tagName,
               cls: el.className,
               id: el.id,
               text: (el.textContent || "").trim().slice(0, 30),
-              height: Math.round(rect.height * 10) / 10,
+              height: rect.height,
+              width: rect.width,
             });
           }
         }
@@ -965,102 +1192,70 @@ async function testGroup7LayoutAndAccessibility(browser, baseUrl) {
       );
 
       // 4. WCAG AA contrast >= 4.5:1 on completed .set-btn and #copy-checkin-btn (idle & .is-copied)
-      const contrastChecks = await page.evaluate(() => {
-        function parseRgba(str) {
-          const m = str.match(/rgba?\(([^)]+)\)/);
-          if (!m) return null;
-          const parts = m[1].split(",").map((p) => parseFloat(p.trim()));
-          return {
-            r: parts[0],
-            g: parts[1],
-            b: parts[2],
-            a: parts.length > 3 ? parts[3] : 1,
-          };
-        }
-        function composite(fg, bg) {
-          const a = fg.a;
-          return {
-            r: fg.r * a + bg.r * (1 - a),
-            g: fg.g * a + bg.g * (1 - a),
-            b: fg.b * a + bg.b * (1 - a),
-            a: 1,
-          };
-        }
-        function effectiveBg(el) {
-          const chain = [];
-          let cur = el;
-          while (cur) {
-            const bg = parseRgba(window.getComputedStyle(cur).backgroundColor);
-            if (bg && bg.a > 0) chain.unshift(bg);
-            cur = cur.parentElement;
+      const checkContrast = async (selectors) => {
+        const results = await page.evaluate((selectors) => {
+          function parseRgba(str) {
+            const m = str.match(/rgba?\(([^)]+)\)/);
+            if (!m) return null;
+            const parts = m[1].split(",").map((p) => parseFloat(p.trim()));
+            return {
+              r: parts[0],
+              g: parts[1],
+              b: parts[2],
+              a: parts.length > 3 ? parts[3] : 1,
+            };
           }
-          let out = { r: 11, g: 13, b: 17, a: 1 };
-          for (const layer of chain) {
-            out = composite(layer, out);
+          function composite(fg, bg) {
+            const a = fg.a;
+            return {
+              r: fg.r * a + bg.r * (1 - a),
+              g: fg.g * a + bg.g * (1 - a),
+              b: fg.b * a + bg.b * (1 - a),
+              a: 1,
+            };
           }
-          return out;
-        }
-        function luminance(c) {
-          const norm = [c.r, c.g, c.b].map((v) => {
-            const s = v / 255;
-            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-          });
-          return 0.2126 * norm[0] + 0.7152 * norm[1] + 0.0722 * norm[2];
-        }
-        function contrast(el) {
-          const bg = effectiveBg(el);
-          const fgRaw = parseRgba(window.getComputedStyle(el).color);
-          const fg = composite(fgRaw, bg);
-          const l1 = luminance(fg);
-          const l2 = luminance(bg);
-          return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-        }
+          function effectiveBg(el) {
+            const chain = [];
+            let cur = el;
+            while (cur) {
+              const bg = parseRgba(window.getComputedStyle(cur).backgroundColor);
+              if (bg && bg.a > 0) chain.unshift(bg);
+              cur = cur.parentElement;
+            }
+            let out = { r: 11, g: 13, b: 17, a: 1 };
+            for (const layer of chain) {
+              out = composite(layer, out);
+            }
+            return out;
+          }
+          function luminance(c) {
+            const norm = [c.r, c.g, c.b].map((v) => {
+              const s = v / 255;
+              return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+            });
+            return 0.2126 * norm[0] + 0.7152 * norm[1] + 0.0722 * norm[2];
+          }
+          function contrast(el) {
+            const bg = effectiveBg(el);
+            const fgRaw = parseRgba(window.getComputedStyle(el).color);
+            const fg = composite(fgRaw, bg);
+            const l1 = luminance(fg);
+            const l2 = luminance(bg);
+            return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+          }
 
-        const completedSet = document.querySelector('.set-btn[aria-pressed="true"]');
-        const copyBtn = document.getElementById("copy-checkin-btn");
-        return {
-          completedSetRatio: completedSet ? contrast(completedSet) : 0,
-          copyIdleRatio: copyBtn ? contrast(copyBtn) : 0,
-        };
-      });
-
-      assert.ok(
-        contrastChecks.completedSetRatio >= 4.5,
-        `Expected completed .set-btn contrast >= 4.5, got ${contrastChecks.completedSetRatio.toFixed(2)}`,
-      );
-      assert.ok(
-        contrastChecks.copyIdleRatio >= 4.5,
-        `Expected #copy-checkin-btn idle contrast >= 4.5, got ${contrastChecks.copyIdleRatio.toFixed(2)}`,
-      );
-
-      // Trigger .is-copied and verify contrast >= 4.5
+          return selectors.map((selector) => [selector, contrast(document.querySelector(selector))]);
+        }, selectors);
+        for (const [selector, ratio] of results) {
+          assert.ok(ratio >= 4.5, `${selector} contrast was ${ratio.toFixed(2)} at ${vp.width}px`);
+        }
+      };
+      await checkContrast([
+        '.set-btn[aria-pressed="true"]', "#copy-checkin-btn", ".rep-input",
+        ".last-session-chip", ".last-session-note",
+      ]);
       await page.locator("#copy-checkin-btn").click();
-      const copiedRatio = await page.evaluate(() => {
-        const copyBtn = document.getElementById("copy-checkin-btn");
-        if (!copyBtn) return 0;
-        const parse = (str) => {
-          const m = str.match(/rgba?\(([^)]+)\)/);
-          const p = m[1].split(",").map((x) => parseFloat(x.trim()));
-          return { r: p[0], g: p[1], b: p[2], a: p.length > 3 ? p[3] : 1 };
-        };
-        const lum = (c) => {
-          const n = [c.r, c.g, c.b].map((v) => {
-            const s = v / 255;
-            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
-          });
-          return 0.2126 * n[0] + 0.7152 * n[1] + 0.0722 * n[2];
-        };
-        const s = window.getComputedStyle(copyBtn);
-        const fg = parse(s.color);
-        const bg = parse(s.backgroundColor);
-        const l1 = lum(fg);
-        const l2 = lum(bg);
-        return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
-      });
-      assert.ok(
-        copiedRatio >= 4.5,
-        `Expected #copy-checkin-btn.is-copied contrast >= 4.5, got ${copiedRatio.toFixed(2)}`,
-      );
+      await checkContrast(["#copy-checkin-btn.is-copied"]);
 
       // 4b. Toast must NOT overlap #rest-banner when rest timer is running
       const toastVsBanner = await page.evaluate(() => {
@@ -1103,27 +1298,49 @@ async function testGroup7LayoutAndAccessibility(browser, baseUrl) {
         clearance.noteBottom <= clearance.dockTop + 1,
         `Last card control overlapped by .bottom-dock on ${vp.width}x${vp.height}: noteBottom=${clearance.noteBottom} > dockTop=${clearance.dockTop}`,
       );
+
+      await page.locator("#history-btn").click();
+      for (const tab of ["calendar", "history"]) {
+        await page.locator(`#dialog-tab-${tab}`).click();
+        const panel = page.locator(`#dialog-panel-${tab}`);
+        await checkContrast([`#dialog-panel-${tab} .entry-copy-btn`]);
+        const issues = await panel.evaluate((panel) => {
+          const problems = [];
+          for (const el of [document.documentElement, panel.closest("dialog"), panel]) {
+            if (el.scrollWidth > el.clientWidth) problems.push([el.id, el.scrollWidth - el.clientWidth]);
+          }
+          for (const el of panel.closest("dialog").querySelectorAll("button")) {
+            const rect = el.getBoundingClientRect();
+            if (rect.height && (rect.height < 44 || rect.width < 44)) {
+              problems.push([el.id || el.className, rect.width, rect.height]);
+            }
+          }
+          return problems;
+        });
+        assert.deepEqual(issues, [], `${tab} at ${vp.width}px: ${JSON.stringify(issues)}`);
+      }
     });
   }
 }
 
 async function testGroup8WorkoutCalendar(browser, baseUrl) {
-  await withPage(browser, { viewport: { width: 320, height: 568 } }, async (page) => {
+  await withPage(browser, { viewport: { width: 320, height: 568 }, mockClipboard: true }, async (page) => {
     const todayKey = getLocalDateKey();
     const yesterdayKey = getRelativeDateKey(-1);
 
     // Seed a completed Pull session from yesterday
-    await page.addInitScript(
+    await page.goto(`${baseUrl}/index.html#push`);
+    await page.evaluate(
       ({ yKey }) => {
         const pullSession = {
-          startedAt: "2026-12-13T09:00:00.000Z",
-          completedAt: "2026-12-13T09:50:00.000Z",
+          startedAt: `${yKey}T09:00:00.000Z`,
+          completedAt: `${yKey}T09:50:00.000Z`,
           exercises: {
-            "lat-pulldown": { weightKg: 45, sets: [true, true, true], note: "", videoMode: "primary" },
-            "seated-cable-row": { weightKg: 40, sets: [true, true, true], note: "", videoMode: "primary" },
-            "face-pull": { weightKg: 20, sets: [true, true, true], note: "", videoMode: "primary" },
-            "rear-delt-fly": { weightKg: 15, sets: [true, true, true], note: "", videoMode: "primary" },
-            "db-bicep-curl": { weightKg: 10, sets: [true, true, true], note: "Felt strong", videoMode: "primary" },
+            "pulldown-pure": { weightKg: 45, sets: [true, true, true], note: "", videoMode: "primary" },
+            "low-row-pure": { weightKg: 40, sets: [true, true, true], note: "", videoMode: "primary" },
+            "row-pure-wide": { weightKg: 20, sets: [true, true, true], note: "", videoMode: "primary" },
+            "reverse-pec-deck": { weightKg: 15, sets: [true, true, true], note: "", videoMode: "primary" },
+            "ez-bar-curl": { weightKg: 10, sets: [true, true, true], note: "Felt strong", videoMode: "alt" },
           },
         };
         window.localStorage.setItem(
@@ -1134,7 +1351,9 @@ async function testGroup8WorkoutCalendar(browser, baseUrl) {
       { yKey: yesterdayKey },
     );
 
-    await page.goto(`${baseUrl}/index.html#push`, { waitUntil: "networkidle" });
+    await page.locator("#exercise-tricep-extension .set-btn").first().click();
+    assert.equal(await page.locator(".program-tab.is-active .tab-badge").textContent(), "+1 opt");
+    await page.locator("#exercise-tricep-extension .set-btn").first().click();
 
     // Start Push workout by completing 1 set -> should create an In Progress calendar entry
     await page.locator(".exercise-card").first().locator(".set-btn").first().click();
@@ -1173,6 +1392,28 @@ async function testGroup8WorkoutCalendar(browser, baseUrl) {
     assert.equal(overflow.docOverflow, false, "Expected no page overflow on 320px with calendar open");
     assert.equal(overflow.dialogOverflow, false, "Expected no dialog overflow on 320px with calendar open");
 
+    const previousMonth = yesterdayKey.slice(0, 7) !== todayKey.slice(0, 7);
+    if (previousMonth) await page.locator("#calendar-prev-btn").click();
+    const yesterday = page.locator(`.calendar-day[data-date="${yesterdayKey}"]`);
+    assert.equal(await yesterday.locator(".cal-badge-pull.is-completed").textContent(), "Pull✓");
+    await yesterday.click();
+    const detail = page.locator(".calendar-detail-card");
+    assert.match(await detail.textContent(), /Pull Session.*Completed.*15\/15 core/);
+    assert.match(await detail.textContent(), /\[Swap: Machine Preacher Curl\].*Felt strong/);
+    await detail.locator(".entry-copy-btn").click();
+    const copied = await page.evaluate(() => window.__copiedTexts.at(-1));
+    assert.ok(copied.startsWith(`### ${yesterdayKey} - Pull Session (15/15 core sets)`));
+    assert.match(copied, /\[Swap: Machine Preacher Curl\]: 3\/3 sets @ 10 kg — Felt strong/);
+    assert.match(await page.locator("#dialog-feedback").textContent(), /Copied/);
+    await page.locator("#dialog-tab-history").click();
+    const pull = page.locator(".history-entry", { hasText: "Pull Session" });
+    assert.match(await pull.textContent(), /\[Swap: Machine Preacher Curl\]/);
+    await pull.locator(".entry-copy-btn").click();
+    assert.deepEqual(await page.evaluate(() => window.__copiedTexts), [copied, copied]);
+    assert.match(await page.locator("#dialog-feedback").textContent(), /Copied/);
+    await page.locator("#dialog-tab-calendar").click();
+    if (previousMonth) await page.locator("#calendar-today-btn").click();
+
     // Month navigation (prev -> shows Today button -> click Today returns)
     await page.locator("#calendar-prev-btn").click();
     await page.locator("#calendar-today-btn").waitFor({ state: "visible" });
@@ -1185,6 +1426,7 @@ async function testGroup8WorkoutCalendar(browser, baseUrl) {
 
     const remainingCoreBtns = page.locator('.exercise-card:not(.is-optional) .set-btn[aria-pressed="false"]');
     const remainingCount = await remainingCoreBtns.count();
+    assert.equal(remainingCount, 14);
     for (let i = 0; i < remainingCount; i += 1) {
       await remainingCoreBtns.first().click();
     }
@@ -1194,12 +1436,54 @@ async function testGroup8WorkoutCalendar(browser, baseUrl) {
     }, todayKey);
     assert.ok(storedAfterComplete?.completedAt, "Expected completedAt timestamp once all core sets done");
 
+    assert.equal(await page.locator("#sets-counter").textContent(), "15 / 15 sets");
+    assert.equal(await page.locator('.is-optional .set-btn[aria-pressed="false"]').count(), 2);
+    await page.locator("#filter-remaining-btn").click();
+    assert.equal(await page.locator(".exercise-card").count(), 1);
+    assert.match(await page.locator(".core-complete-note").textContent(), /optional finisher/);
+    await page.reload();
+    assert.equal(await page.locator("#sets-counter").textContent(), "15 / 15 sets");
+    assert.equal(await page.locator('.is-optional .set-btn[aria-pressed="false"]').count(), 2);
+
     // Re-open Calendar -> Today's badge is now completed
     await page.locator("#session-date-btn").click();
     await page.locator("#dialog-panel-calendar").waitFor({ state: "visible" });
     assert.equal(await todayCell.locator(".cal-badge-push.is-completed").count(), 1);
-    assert.match((await page.locator("#calendar-day-detail").textContent()) || "", /Completed/);
+    assert.match(await page.locator("#calendar-day-detail").textContent(), /Completed.*15\/15 core/);
+    if (previousMonth) await page.locator("#calendar-prev-btn").click();
+    assert.equal(await yesterday.locator(".cal-badge-pull.is-completed").count(), 1);
+    await yesterday.click();
+    assert.match(await detail.textContent(), /Pull Session.*Completed.*Felt strong/);
   });
+  await withPage(browser, {}, async (page) => {
+    await page.goto(`${baseUrl}/index.html#legs`);
+    await page.locator(".note-input").first().fill("Check squat depth");
+    await page.locator("#session-date-btn").click();
+    assert.equal(await page.locator(".calendar-status-pill").textContent(), "Notes only");
+    assert.match(await page.locator("#calendar-day-detail").textContent(), /Check squat depth/);
+    assert.equal(await page.locator("#calendar-month-stats").textContent(), "0 workouts this month");
+  });
+}
+
+function testGroup9AppleNote() {
+  const run = (...args) => execFileSync(
+    process.execPath, ["scripts/sync-apple-note.mjs", ...args],
+    { cwd: ROOT_DIR, encoding: "utf8" },
+  );
+  assert.equal(run("--mode", "check").trim(), "OK: 3 programs, 18 exercises validated.");
+  const html = run("--mode", "html", "--all", "--url", "https://example.org/?a=1&b=2");
+  assert.equal(html.match(/<h3>/g)?.length, 18);
+  for (const program of ["Push", "Pull", "Legs"]) {
+    assert.ok(html.includes(`<h1>${program} Session</h1>`));
+    assert.ok(html.includes(`href="https://example.org/?a=1&amp;b=2#${program.toLowerCase()}"`));
+  }
+  assert.match(html, /3 x 10-12 @ 60 kg · Rest 120s/);
+  assert.match(html, /Swap: Incline Chest Press/);
+  assert.match(html, /Seated Machine Ab Crunch \(Optional\)/);
+  assert.match(html, /<ol>[\s\S]*<li>.*<\/li>[\s\S]*<\/ol>/);
+  const pull = run("--mode", "html", "--program", "pull");
+  assert.match(pull, /<h1>Pull Session<\/h1>/);
+  assert.doesNotMatch(pull, /Push Session|Legs Session/);
 }
 
 async function main() {
@@ -1213,9 +1497,10 @@ async function main() {
     ["3. Session persistence & sanitization", testGroup3SessionPersistenceAndSanitization],
     ["4. Rest timer state machine & controls", testGroup4RestTimerAndControls],
     ["5. Filtering, collapse, swap & video facade", testGroup5FilteringCollapseSwapVideo],
-    ["6. Check-in export, History dialog, & Reset + Undo", testGroup6CheckinHistoryAndResetUndo],
+    ["6. Check-in, reps, History, JSON backup & Reset + Undo", testGroup6CheckinHistoryAndResetUndo],
     ["7. Layout & Accessibility invariants", testGroup7LayoutAndAccessibility],
     ["8. Workout calendar logging & lifecycle", testGroup8WorkoutCalendar],
+    ["9. Apple Notes validation & HTML export", testGroup9AppleNote],
   ];
 
   let passed = 0;

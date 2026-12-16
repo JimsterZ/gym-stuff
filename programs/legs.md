@@ -37,7 +37,7 @@
 
 ### 6. (Optional Finisher) Standing Calf Raise (Hack Squat Pure - 2 Legs)
 - **Target:** `2 x 12-15 @ 50 kg`
-- **Cues:** Place balls of both feet on the bottom edge of the Hack Squat platform with legs straight (not hyperextended). Pause 1-2 seconds in the full bottom stretch before pressing all the way up onto your toes.
+- **Cues:** Optional finisher. Place balls of both feet on the bottom edge of the Hack Squat platform with legs straight (not hyperextended). Pause 1-2 seconds in the full bottom stretch before pressing all the way up onto your toes.
 - **Video:** [Build BIGGER Calves (DO THIS!)](https://www.youtube.com/shorts/wdOkFomQNp8)
 
 ---
